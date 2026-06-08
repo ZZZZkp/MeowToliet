@@ -22,8 +22,14 @@ FROM base AS runtime
 
 RUN pip install --no-cache-dir -e .
 
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
 EXPOSE 8000
 
+# Entrypoint waits for postgres/redis before running the command, so a daemon-driven
+# `restart: unless-stopped` relaunch (which ignores compose depends_on) cannot crash-loop.
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["sh", "-lc", "PYTHONPATH=src python -m alembic upgrade head && PYTHONPATH=src python -m uvicorn meow_toilet.app.main:app --host \"${APP_HOST:-0.0.0.0}\" --port \"${APP_PORT:-8000}\""]
 
 FROM base AS test
