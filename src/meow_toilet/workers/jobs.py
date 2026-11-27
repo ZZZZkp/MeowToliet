@@ -4,9 +4,9 @@ import argparse
 import asyncio
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
+import structlog
 from arq.connections import RedisSettings
 
 from meow_toilet.adapters.feishu import FeishuBitableSink
@@ -16,14 +16,18 @@ from meow_toilet.adapters.video import FfmpegVideoProcessor
 from meow_toilet.config import get_settings
 from meow_toilet.domain.entities import JobStatus, MediaTask, PipelineRequest, SyncStatus
 from meow_toilet.observability import configure_logging
-from meow_toilet.services.interfaces import MediaTaskStore
 from meow_toilet.services.artifacts import PersistentArtifactStore
 from meow_toilet.services.feishu_sync import FeishuSyncService
-from meow_toilet.services.pipeline import LitterEventPipeline
+from meow_toilet.services.interfaces import MediaTaskStore
+from meow_toilet.services.pipeline import (
+    LitterEventPipeline,
+    MediaAcquisitionFailed,
+    MediaPending,
+    UnchangedEvidence,
+)
 from meow_toilet.services.retries import RetryPolicy, classify_failure
 from meow_toilet.services.sql_task_store import SqlAlchemyMediaTaskStore
 from meow_toilet.services.temp_files import TemporaryMediaStore
-import structlog
 
 
 def _utc_now() -> datetime:
@@ -59,10 +63,10 @@ class MediaJobWorker:
             if started is None:
                 return task
             return await self._process_started_task(started)
-        if task.status == JobStatus.SUCCEEDED and task.feishu_sync_status in {
-            SyncStatus.PENDING,
-            SyncStatus.FAILED,
-        }:
+        if (
+            task.status in {JobStatus.SUCCEEDED, JobStatus.MEDIA_FAILED}
+            and task.feishu_sync_status in {SyncStatus.PENDING, SyncStatus.FAILED}
+        ):
             started_sync = await self._task_store.start_feishu_sync(
                 task_id,
                 started_at=self._now_provider(),
@@ -98,8 +102,25 @@ class MediaJobWorker:
             )
 
     async def _process_started_task(self, task: MediaTask) -> MediaTask:
+        if (
+            task.evidence_state
+            and not task.evidence_state.get("manual_retry")
+            and self._now_provider() > datetime.fromisoformat(task.evidence_state["deadline"])
+        ):
+            return await self._task_store.defer_evidence(
+                task.id, self._now_provider(), "7 天自动追补已到期；可手动重试", missing=True
+            )
         try:
-            outcome = await self._pipeline.run(PipelineRequest(media=task.media))
+            outcome = await self._pipeline.run(
+                PipelineRequest(media=task.media, evidence_state=task.evidence_state)
+            )
+        except (MediaAcquisitionFailed, MediaPending, UnchangedEvidence) as exc:
+            return await self._task_store.defer_evidence(
+                task.id,
+                self._now_provider(),
+                str(exc),
+                missing=isinstance(exc, MediaAcquisitionFailed),
+            )
         except Exception as exc:
             failed_at = self._now_provider()
             failure = classify_failure(exc)

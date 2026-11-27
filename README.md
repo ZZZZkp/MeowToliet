@@ -2,6 +2,48 @@
 
 PetKit -> Gemini -> Feishu 的猫砂盆事件流水线与轻量看板。
 
+## Design documents
+
+- [如厕视频与清理图片联合鉴定设计](docs/superpowers/specs/2026-10-27-toileting-video-cleaning-images-analysis-design.md) (2026-10-27，已实施，隔离验收见下文)
+
+## 联合鉴定流程（2026-10-27）
+
+新发现的真实如厕事件使用 `type=0` 查询，仅 `pet_out/eventType=10` 进入鉴定。
+视频与通过 `relatedEvent` 明确关联的全部清理图片共同参与分析。确认排泄需要独立静态证据复核，录像中的未排泄判断则与追补后的清理照片状态核对。
+「排泄确认状态」和「排泄类型」分别记录。确认排泄包括小便、大便、两者都有和类型不明。
+证据不足时保留为「是否排泄待确认」，并记录遮挡、缺素材或冲突等原因。
+「确认未排泄」要求完整录像覆盖进盆、离盆和关键过程且不见排泄物，并且七天追补到期后成功查询仍无关联清理照片或待上传条目。
+
+- 保持每日轮询；首次缺素材等待下一次有效每日轮询，再使用已有素材降级。
+- 按 `APP_TIMEZONE` 查询当天及前 7 天；任务保存等待轮次、事件发生后 7 天的截止时间和已分析素材版本。
+- 新素材补判更新原任务，保留前后结论；相同可用素材不会重复调用 AI。
+- 本地保留所有明确关联的清理照片，并标出支持结论的照片。待复核录像保存至事件发生后七天，随后清理；照片和判定历史继续保留。
+- 看板显示完整图组、可放大图片、素材缺失说明和版本历史；无法定位实物时不编造截图或播放秒数。
+- 飞书「正式排泄记录」和「是否排泄待复核」视图按排泄确认状态筛选，同一事件复核后更新原行。新判为未排泄的事件只留在本地，已有飞书行则更新状态并退出这两个视图。
+- 飞书保留原截图栏和清理图片附件栏。确认排泄的记录上传支持结论的照片，待复核记录附上可用的关联照片。同步失败只重试同步。
+- 新流程状态通过新增的可空 `evidence_state` 字段迁移，已有正式历史任务不会自动加入追补。
+- 新写入的业务时间统一转 UTC 入库，避免 SQLite 丢失时区后产生 8 小时偏差。
+
+开发与实测说明见 [联合鉴定验收记录](docs/superpowers/verification/2026-10-27-joint-evidence-verification.md)。
+
+隔离复测入口（会下载小佩素材；`--analyze` 会上传 Gemini）：
+
+```bash
+PYTHONPATH=src python scripts/validate_joint_evidence.py \
+  --source-day 2026-10-27 --output-dir ./tmp/joint-acceptance --analyze
+```
+
+可选 `--feishu-test-table-id` 仅接受不同于正式配置的测试表 ID；不指定则不写飞书。
+数据库升级仍使用 `PYTHONPATH=src python -m alembic upgrade head`。
+
+首次启用排泄确认视图时运行以下命令。补录只处理已使用 `pet_out` 流程完成鉴定的旧任务。
+
+```bash
+docker compose exec -T worker python -m meow_toilet.review_setup views
+docker compose exec -T worker python -m meow_toilet.review_setup backfill
+docker compose exec -T worker python -m meow_toilet.review_setup backfill --apply
+```
+
 ## Current status
 
 This repository now has the core `Phase 0` through `Phase 2` path working end to end and includes
@@ -81,6 +123,15 @@ Screenshots extracted from analyzed events are now persisted under `./tmp/screen
 the background Feishu sync stage. PetKit previews are persisted under `./tmp/previews` during
 polling so the dashboard can serve them directly from local storage.
 
+For legacy video-only tasks, the dashboard prefers the saved analysis screenshot, falling back to
+the PetKit preview if the screenshot is missing or invalid. Gemini returns a separate `screenshot_offset_seconds` for the
+clearest visible stool frame; the event timestamp still uses `event_offset_seconds`. When no stool
+frame is clearly visible, the screenshot offset is null and the stool description is `看不清`.
+In that case the event-time frame remains a context image, not proof that stool is visible.
+Old responses without a screenshot offset also fall back to the event-time frame. Screenshot
+extraction validates the offset against video duration and checks that an image was produced.
+These changes affect new analyses; existing saved screenshots require reanalysis to change.
+
 ### Docker test mode
 
 ```bash
@@ -148,7 +199,8 @@ Live field type inspection currently returns:
 - `大便描述`: `Text`
 - `大便照片`: `Attachment`
 
-Ambiguous Gemini results now map directly to the `看不清` single-select option in `排泄类型`.
+Legacy ambiguous results retain `看不清`. New joint-evidence results use `无法判断`, and the existing
+options remain available; the new workflow adds its five Chinese result names without rewriting old rows.
 
 ## Latest validated outcomes
 

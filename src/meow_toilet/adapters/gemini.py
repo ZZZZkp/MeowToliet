@@ -1,36 +1,50 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
-from dataclasses import dataclass
-from datetime import timedelta
-from pathlib import Path
+import math
 import re
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 import structlog
 
 from meow_toilet.config import Settings
-from meow_toilet.domain.entities import AnalysisResult, EliminationType, PetKitMedia
+from meow_toilet.domain.entities import (
+    AnalysisResult,
+    EliminationStatus,
+    EliminationType,
+    PetKitMedia,
+)
 from meow_toilet.errors import ExternalServiceError
 
 GEMINI_FILE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "event_offset_seconds": {
-            "type": "number",
+            "type": ["number", "null"],
             "description": "排泄物第一次清晰出现时，从视频开头开始计算的秒数偏移。",
+        },
+        "screenshot_offset_seconds": {
+            "type": ["number", "null"],
+            "description": (
+                "用于截图的最佳视频秒数偏移，与事件时间独立。大便应选择实物最清晰、"
+                "遮挡最少的一帧。小便、尿团、类型不明但可确认的排泄物也可以截图。"
+                "全片没有清晰可见的本次排泄物时返回 null。"
+            ),
         },
         "elimination_type": {
             "type": "string",
-            "enum": ["poop", "pee", "unknown"],
+            "enum": ["poop", "pee", "both", "none", "unknown"],
         },
         "stool_shape_note": {
             "type": ["string", "null"],
             "description": (
-                "如果是大便，用中文描述是否成型、干燥程度、是否有软便等；"
+                "如果是大便，只用中文描述直接可见的形态；不推断干燥程度或健康；"
                 "如果看不清则返回“看不清”；如果是小便则返回 null。"
             ),
         },
@@ -45,6 +59,7 @@ GEMINI_FILE_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "event_offset_seconds",
+        "screenshot_offset_seconds",
         "elimination_type",
         "stool_shape_note",
         "confidence",
@@ -52,21 +67,61 @@ GEMINI_FILE_SCHEMA: dict[str, Any] = {
     ],
 }
 
-GEMINI_PROMPT = """你正在分析一段猫砂盆视频。
-
-你必须只返回一个 JSON 对象，且字段名、字段类型必须严格符合给定 schema。
-不要输出 markdown、不要输出代码块、不要输出额外解释。
-
-规则：
-- event_offset_seconds 必须是排泄物第一次清晰出现的秒数偏移，可以带小数。
-- elimination_type 只能是 poop、pee、unknown 之一。
-- 如果识别为 pee，stool_shape_note 必须返回 null，不要描述大便情况。
-- 如果识别为 poop，stool_shape_note 必须用中文描述大便状态，包括是否成型、干燥程度、是否有软便等。
-- 猫的大便正常情况下通常偏干燥；如果明显湿润、发软、软便或不成型，应如实写出。
-- 如果看不清、被遮挡、过暗、过糊，无法可靠判断大便状态，则 stool_shape_note 返回“看不清”。
-- 如果整体都看不清，elimination_type 返回 unknown，并把 raw_summary 写成简短中文说明。
-- confidence 必须在 0 到 1 之间。
-- raw_summary 必须是简洁、客观的中文，不要夸张推断。
+GEMINI_PROMPT = """鉴定同一次真实如厕事件的视频及全部关联清理图片。仅返回符合 schema 的 JSON。
+五类结果：poop 大便；pee 小便；both 大小便都有；none 未见排泄；unknown 无法判断。
+视频观察过程，清理图补充实物。结合全部证据，描述具体可见依据。
+不要根据蹲姿、停留时间、清理动作、isShit 标记或常识推断排泄。
+尿团、普通猫砂结块、阴影、原有残留不能直接当作本次新排出的大便。
+证据不足、遮挡、模糊、证据矛盾无法解释时返回 unknown；高置信度不能替代证据。
+none 仅表示完整录像支持未发生排泄。必须能看到猫进入、离开和关键区域的变化，
+能排除录像期间发生排泄才返回 none。缺视频、截断、遮挡、仅有清理图均返回 unknown。
+如果明确看见本次新产生的排泄物，但分不清类型，返回 unknown 和 untyped_waste。
+event_offset_seconds 和 screenshot_offset_seconds 都允许 null。视频中不能定位实物则必须 null；
+清理图支持分类也不能据此捏造视频时间。偏移为从视频开始的播放秒数，不能超出时长。
+截图偏移独立于事件偏移，选择最清晰可见、遮挡最少的实物帧，不机械选择首次出现时间。
+仅描述直接观察到的形态，不推断干燥程度或健康状态。pee 的 stool_shape_note 返回 null。
+cleaning_image_ids 列出支持判断的清理图片标识，不得引用未提供的图片。
+raw_summary 用中文说明具体依据、素材缺失或矛盾原因。confidence 在 0 到 1 之间。
+"""
+GEMINI_FILE_SCHEMA["properties"]["cleaning_image_ids"] = {
+    "type": "array",
+    "items": {"type": "string"},
+}
+GEMINI_FILE_SCHEMA["required"].append("cleaning_image_ids")
+GEMINI_FILE_SCHEMA["properties"]["visual_evidence"] = {
+    "type": "string",
+    "enum": ["exposed_stool", "urine", "both", "untyped_waste", "no_waste", "indeterminate"],
+    "description": (
+        "能辨认排泄物本体才选 exposed_stool；仅砂粒包覆的结块或条状砂团为 "
+        "indeterminate；urine 需可见尿液或能可靠区分的尿团。"
+    ),
+}
+GEMINI_FILE_SCHEMA["properties"]["video_evidence_visible"] = {
+    "type": "boolean",
+    "description": "视频中可直接定位排泄物实物，不是姿势或刨砂动作",
+}
+GEMINI_FILE_SCHEMA["properties"]["full_visit_visible"] = {
+    "type": "boolean",
+    "description": "完整看到猫进盆、离盆，且关键时间和区域无足以掩盖排泄的缺失或遮挡。",
+}
+GEMINI_FILE_SCHEMA["required"].extend(
+    ["visual_evidence", "video_evidence_visible", "full_visit_visible"]
+)
+POSITIVE_VISUAL_EVIDENCE = {
+    EliminationType.POOP: "exposed_stool",
+    EliminationType.PEE: "urine",
+    EliminationType.BOTH: "both",
+    EliminationType.UNKNOWN: "untyped_waste",
+}
+GEMINI_PROMPT += """
+关键核对：砂粒完全包覆的条状、圆柱状或块状物，只能描述为结块；单靠轮廓不能区分大便和尿团。
+只有能看清排泄物本体、足以排除砂团/尿团的证据才选 exposed_stool，并说明可见颜色、表面等实际依据；
+不能因为结块是长条状就称为大便。仅看见结块且无法确定物质来源时，
+visual_evidence=indeterminate，elimination_type=unknown。
+尿液或尿团也需可靠视觉依据；不能用“发现结块，判断为小便”的默认规则。
+视频中没有明确可见的排泄物时 video_evidence_visible=false，两个时间字段均为 null。
+猫蹲下、排泄姿势、猫离开、刨砂开始或结束都不能作为排泄物可见时间。
+如仅有清理图能辨认排泄物本体，允许分类但 video_evidence_visible=false，时间字段仍为 null。
 """
 
 
@@ -114,19 +169,158 @@ class GeminiAnalyzer:
         decoded_video: Path,
         media: PetKitMedia,
     ) -> AnalysisResult:
-        uploaded_file = await self._upload_file(decoded_video)
+        return await self.analyze_litter_evidence(decoded_video, media)
+
+    async def analyze_litter_evidence(
+        self,
+        decoded_video: Path | None,
+        media: PetKitMedia,
+        *,
+        missing_reasons: tuple[str, ...] = (),
+    ) -> AnalysisResult:
+        from dataclasses import replace
+
+        uploaded_file = None
+        active_file = None
         try:
-            active_file = await self._wait_until_active(uploaded_file.name)
-            payload = await self._generate_structured_response(active_file)
+            if decoded_video is not None:
+                uploaded_file = await self._upload_file(decoded_video)
+                active_file = await self._wait_until_active(uploaded_file.name)
+            payload = await self._generate_structured_response(active_file, media=media)
         finally:
-            try:
-                await self._delete_file(uploaded_file.name)
-            except ExternalServiceError:
-                self._logger.warning(
-                    "gemini_file_delete_failed",
-                    file_name=uploaded_file.name,
+            if uploaded_file is not None:
+                try:
+                    await self._delete_file(uploaded_file.name)
+                except ExternalServiceError:
+                    self._logger.warning("gemini_file_delete_failed", file_name=uploaded_file.name)
+        try:
+            result = self._payload_to_result(payload, media)
+            if media.event_type == "pet_out":
+                expected = {
+                    EliminationType.POOP: "exposed_stool",
+                    EliminationType.PEE: "urine",
+                    EliminationType.BOTH: "both",
+                    EliminationType.NONE: "no_waste",
+                }
+                if result.elimination_type != EliminationType.UNKNOWN and (
+                    payload.get("visual_evidence") != expected[result.elimination_type]
+                ):
+                    result = replace(
+                        result,
+                        elimination_type=EliminationType.UNKNOWN,
+                        stool_shape_note=None,
+                        raw_summary="可见实物依据不足，无法判断。模型原说明：" + result.raw_summary,
+                    )
+                if payload.get("video_evidence_visible") is not True:
+                    result = replace(
+                        result, event_offset_seconds=None, screenshot_offset_seconds=None
+                    )
+                if result.elimination_type in {EliminationType.NONE, EliminationType.UNKNOWN}:
+                    result = replace(result, stool_shape_note=None)
+
+            supplied = {image.id for image in media.cleaning_images if image.local_path}
+            if set(result.cleaning_image_ids) - supplied:
+                raise ValueError("Gemini referenced cleaning images that were not provided")
+            source = (
+                "video_and_images"
+                if decoded_video and supplied
+                else "video_only"
+                if decoded_video
+                else "images_only"
+            )
+            return replace(
+                result,
+                evidence_source=source,
+                missing_reasons=missing_reasons,
+                video_supports_no_elimination=(
+                    decoded_video is not None
+                    and result.elimination_type == EliminationType.NONE
+                    and payload.get("visual_evidence") == "no_waste"
+                    and payload.get("full_visit_visible") is True
+                    and payload.get("video_evidence_visible") is False
+                ),
+                event_offset_seconds=result.event_offset_seconds if decoded_video else None,
+                screenshot_offset_seconds=result.screenshot_offset_seconds
+                if decoded_video
+                else None,
+            )
+        except ValueError as exc:
+            raise self._format_error(operation="generate_content", message=str(exc)) from exc
+
+    async def verify_litter_evidence(
+        self, media: PetKitMedia, analysis: AnalysisResult, screenshot: Path | None
+    ) -> AnalysisResult:
+        """Independently check positive claims against still evidence, without priming the label."""
+        from dataclasses import replace
+
+        if analysis.elimination_type == EliminationType.NONE:
+            return replace(
+                analysis,
+                elimination_type=EliminationType.UNKNOWN,
+                event_offset_seconds=None,
+                screenshot_offset_seconds=None,
+                raw_summary=(
+                    "完整录像未见排泄物，需核对清理照片状态。"
+                    if analysis.video_supports_no_elimination
+                    else "录像证据不足，无法确认是否排泄。"
                 )
-        return self._payload_to_result(payload, media)
+                + analysis.raw_summary,
+            )
+        if analysis.elimination_type == EliminationType.UNKNOWN and (
+            analysis.model_payload.get("visual_evidence") != "untyped_waste"
+        ):
+            return analysis
+        if screenshot is None and not any(i.local_path for i in media.cleaning_images):
+            return replace(
+                analysis,
+                elimination_type=EliminationType.UNKNOWN,
+                event_offset_seconds=None,
+                screenshot_offset_seconds=None,
+                stool_shape_note=None,
+                raw_summary="没有可复核的实物截图或清理图，无法判断。" + analysis.raw_summary,
+            )
+        payload = await self._generate_structured_response(
+            None, media=media, review_screenshot=screenshot, review=True
+        )
+        review = self._payload_to_result(payload, media)
+        supplied = {i.id for i in media.cleaning_images if i.local_path}
+        if set(review.cleaning_image_ids) - supplied:
+            raise ValueError("Visual review referenced an image that was not supplied")
+        supported = (
+            payload.get("visual_evidence") == POSITIVE_VISUAL_EVIDENCE.get(review.elimination_type)
+            and review.elimination_type in POSITIVE_VISUAL_EVIDENCE
+        )
+        video_visible = screenshot is not None and payload.get("video_evidence_visible") is True
+        same_type = review.elimination_type == analysis.elimination_type
+        if not same_type or analysis.elimination_type == EliminationType.UNKNOWN:
+            shared_photo = bool(set(analysis.cleaning_image_ids) & set(review.cleaning_image_ids))
+            supported = supported and (video_visible or shared_photo)
+        model_payload = {**analysis.model_payload, "independent_visual_review": payload}
+        if not supported:
+            return replace(
+                analysis,
+                elimination_type=EliminationType.UNKNOWN,
+                elimination_status=EliminationStatus.PENDING,
+                stool_shape_note=None,
+                event_offset_seconds=None,
+                screenshot_offset_seconds=None,
+                raw_summary="静态证据复核无法可靠支持初判：" + review.raw_summary,
+                model_payload=model_payload,
+            )
+        return replace(
+            analysis,
+            elimination_type=analysis.elimination_type if same_type else EliminationType.UNKNOWN,
+            elimination_status=EliminationStatus.CONFIRMED,
+            cleaning_image_ids=review.cleaning_image_ids,
+            stool_shape_note=analysis.stool_shape_note if same_type else None,
+            stool_score=analysis.stool_score if same_type else None,
+            raw_summary=analysis.raw_summary
+            if same_type
+            else ("初判和复核均看到本次排泄物，类型意见不一致。" + review.raw_summary),
+            model_payload=model_payload,
+            event_offset_seconds=analysis.event_offset_seconds if video_visible else None,
+            screenshot_offset_seconds=analysis.screenshot_offset_seconds if video_visible else None,
+        )
 
     async def _upload_file(self, video_path: Path) -> UploadedGeminiFile:
         metadata = {
@@ -200,8 +394,77 @@ class GeminiAnalyzer:
 
     async def _generate_structured_response(
         self,
-        uploaded_file: UploadedGeminiFile,
+        uploaded_file: UploadedGeminiFile | None,
+        *,
+        media: PetKitMedia | None = None,
+        review_screenshot: Path | None = None,
+        review: bool = False,
     ) -> dict[str, Any]:
+        input_parts = []
+        if uploaded_file:
+            input_parts.append(
+                {"file_data": {"mime_type": uploaded_file.mime_type, "file_uri": uploaded_file.uri}}
+            )
+        if media:
+            input_parts.append(
+                {
+                    "text": json.dumps(
+                        {
+                            "event_id": media.raw_event_id,
+                            "event_type": media.event_type,
+                            "missing_reasons": media.evidence_errors,
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            )
+            for image in media.cleaning_images:
+                if image.local_path:
+                    content = Path(image.local_path).read_bytes()
+                    mime = "image/png" if content.startswith(b"\x89PNG") else "image/jpeg"
+                    input_parts.extend(
+                        [
+                            {
+                                "text": (
+                                    f"清理图片 {image.id}, 清理事件 {image.cleaning_event_id}, "
+                                    f"relatedEvent {image.related_event}, 顺序 {image.order}"
+                                )
+                            },
+                            {
+                                "inline_data": {
+                                    "mime_type": mime,
+                                    "data": base64.b64encode(content).decode(),
+                                }
+                            },
+                        ]
+                    )
+        if review_screenshot is not None:
+            input_parts.extend(
+                [
+                    {"text": "独立复核用的视频候选截图，需核对是否有排泄物本体"},
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": base64.b64encode(review_screenshot.read_bytes()).decode(),
+                        }
+                    },
+                ]
+            )
+        input_parts.append({"text": GEMINI_PROMPT})
+        if review:
+            input_parts.append(
+                {
+                    "text": "这是独立静态证据复核，未提供完整视频，不要推断视频过程。"
+                    "只根据全部清理图及存在时的候选视频截图判断。砂粒包覆的圆柱/条状/块状物"
+                    "不能单靠形状确认为大便，也不能因未见大便就默认尿团；"
+                    "不能排除另一解释则 unknown。"
+                    "所有视频时间字段均返回 null，full_visit_visible 返回 false。"
+                    "video_evidence_visible "
+                    "只表示候选截图里确有可辨认的"
+                    "排泄物本体；仅猫的姿势、尾巴、身体、砂面或被砂包覆的结块应为 false。"
+                    "说明直接可见依据和不能排除的解释。"
+                }
+            )
         response = await self._request(
             operation="generate_content",
             method="POST",
@@ -212,17 +475,7 @@ class GeminiAnalyzer:
             json={
                 "contents": [
                     {
-                        "parts": [
-                            {
-                                "file_data": {
-                                    "mime_type": uploaded_file.mime_type,
-                                    "file_uri": uploaded_file.uri,
-                                },
-                            },
-                            {
-                                "text": GEMINI_PROMPT,
-                            },
-                        ],
+                        "parts": input_parts,
                     },
                 ],
                 "generationConfig": {
@@ -282,7 +535,7 @@ class GeminiAnalyzer:
                 "external_request_timeout",
                 operation=operation,
                 elapsed_ms=elapsed_ms,
-                url=url,
+                url=url.split("?", 1)[0],
                 error=str(exc),
             )
             raise ExternalServiceError(
@@ -304,7 +557,7 @@ class GeminiAnalyzer:
                 "external_request_failed",
                 operation=operation,
                 elapsed_ms=elapsed_ms,
-                url=str(response.request.url),
+                url=str(response.request.url).split("?", 1)[0],
                 status_code=status_code,
                 request_id=request_id,
                 retry_after=response.headers.get("Retry-After"),
@@ -325,7 +578,7 @@ class GeminiAnalyzer:
                 "external_request_error",
                 operation=operation,
                 elapsed_ms=elapsed_ms,
-                url=url,
+                url=url.split("?", 1)[0],
                 error=str(exc),
             )
             raise ExternalServiceError(
@@ -434,13 +687,28 @@ class GeminiAnalyzer:
             payload.get("event_offset_seconds"),
         )
         confidence = GeminiAnalyzer._parse_confidence(payload.get("confidence"))
-        event_time = media.started_at + timedelta(seconds=event_offset_seconds)
+        event_time = media.started_at
         stool_score = payload.get("stool_score")
         stool_shape_note = GeminiAnalyzer._normalize_stool_shape_note(
             payload.get("stool_shape_note"),
             elimination_type=elimination_type,
         )
         raw_summary = GeminiAnalyzer._normalize_summary(payload.get("raw_summary"))
+        screenshot_offset = payload.get("screenshot_offset_seconds")
+        if screenshot_offset is not None:
+            try:
+                screenshot_offset = float(screenshot_offset)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid screenshot_offset_seconds from Gemini.") from exc
+            if not math.isfinite(screenshot_offset) or screenshot_offset < 0:
+                raise ValueError("screenshot_offset_seconds must be finite and non-negative.")
+
+        if (
+            "screenshot_offset_seconds" in payload
+            and screenshot_offset is None
+            and elimination_type in {EliminationType.POOP, EliminationType.BOTH}
+        ):
+            stool_shape_note = stool_shape_note if media.cleaning_images else "看不清"
         return AnalysisResult(
             event_time=event_time,
             event_offset_seconds=event_offset_seconds,
@@ -449,6 +717,9 @@ class GeminiAnalyzer:
             stool_shape_note=None if stool_shape_note is None else str(stool_shape_note),
             confidence=confidence,
             raw_summary=raw_summary,
+            screenshot_offset_seconds=screenshot_offset,
+            cleaning_image_ids=tuple(payload.get("cleaning_image_ids") or ()),
+            model_payload=payload,
         )
 
     @staticmethod
@@ -469,6 +740,9 @@ class GeminiAnalyzer:
             "无法判断": EliminationType.UNKNOWN,
             "无法识别": EliminationType.UNKNOWN,
             "未知": EliminationType.UNKNOWN,
+            "none": EliminationType.NONE,
+            "未见排泄": EliminationType.NONE,
+            "大小便都有": EliminationType.BOTH,
             "both": EliminationType.BOTH,
             "大小便": EliminationType.BOTH,
             "混合": EliminationType.BOTH,
@@ -495,7 +769,11 @@ class GeminiAnalyzer:
     @staticmethod
     def _try_parse_json(text: str) -> dict[str, Any] | None:
         candidates = [text]
-        fenced_match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+        fenced_match = re.search(
+            r"```(?:json)?\s*(.*?)\s*```",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
         if fenced_match:
             candidates.append(fenced_match.group(1))
         for candidate in candidates:
@@ -526,6 +804,7 @@ class GeminiAnalyzer:
     @staticmethod
     def _parse_key_value_lines(text: str) -> dict[str, Any] | None:
         key_aliases = {
+            "screenshot_offset_seconds": ("screenshot_offset_seconds", "截图时间"),
             "event_offset_seconds": (
                 "event_offset_seconds",
                 "eventoffsetseconds",
@@ -581,6 +860,11 @@ class GeminiAnalyzer:
     @staticmethod
     def _canonicalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
         aliases = {
+            "visual_evidence": ("visual_evidence",),
+            "full_visit_visible": ("full_visit_visible",),
+            "video_evidence_visible": ("video_evidence_visible",),
+            "cleaning_image_ids": ("cleaning_image_ids",),
+            "screenshot_offset_seconds": ("screenshot_offset_seconds", "截图时间"),
             "event_offset_seconds": (
                 "event_offset_seconds",
                 "排泄时间",
@@ -618,7 +902,7 @@ class GeminiAnalyzer:
         normalized_payload = {
             GeminiAnalyzer._normalize_lookup_text(key): value for key, value in payload.items()
         }
-        return {
+        result = {
             key: next(
                 (
                     normalized_payload[GeminiAnalyzer._normalize_lookup_text(alias)]
@@ -629,27 +913,43 @@ class GeminiAnalyzer:
             )
             for key, supported_aliases in aliases.items()
         }
+        if not any(
+            GeminiAnalyzer._normalize_lookup_text(alias) in normalized_payload
+            for alias in aliases["screenshot_offset_seconds"]
+        ):
+            result.pop("screenshot_offset_seconds")
+        return result
 
     @staticmethod
-    def _parse_event_offset_seconds(value: Any) -> float:
+    def _parse_event_offset_seconds(value: Any) -> float | None:
+        if value is None:
+            return None
         if isinstance(value, (int, float)):
-            return max(0.0, float(value))
+            parsed = float(value)
+            if not math.isfinite(parsed) or parsed < 0:
+                raise ValueError("Invalid event_offset_seconds")
+            return parsed
         text = str(value or "").strip()
-        if not text:
-            return 0.0
+        if not text or text.lower() in {"null", "none", "unknown"}:
+            return None
         time_text = text.removesuffix("秒").strip()
         if ":" in time_text:
             try:
                 total = 0.0
                 for segment in time_text.split(":"):
                     total = (total * 60) + float(segment)
-                return max(0.0, total)
+                if not math.isfinite(total) or total < 0:
+                    raise ValueError("Invalid event_offset_seconds")
+                return total
             except ValueError:
                 pass
         match = re.search(r"-?\d+(?:\.\d+)?", time_text)
         if not match:
-            return 0.0
-        return max(0.0, float(match.group(0)))
+            raise ValueError("Invalid event_offset_seconds")
+        parsed = float(match.group(0))
+        if parsed < 0:
+            raise ValueError("Invalid event_offset_seconds")
+        return parsed
 
     @staticmethod
     def _parse_confidence(value: Any) -> float:

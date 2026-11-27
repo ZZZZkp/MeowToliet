@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 
 
@@ -50,15 +51,23 @@ class FfmpegVideoProcessor:
         second_offset: float,
         destination: Path,
     ) -> Path:
+        if not math.isfinite(second_offset) or second_offset < 0:
+            raise ValueError("Screenshot offset must be finite and non-negative.")
+        duration = await self.probe_duration(decoded_video)
+        if not math.isfinite(duration) or duration <= 0 or second_offset > duration:
+            raise ValueError(
+                f"Screenshot offset {second_offset} is outside video duration {duration}.",
+            )
+        second_offset = min(second_offset, max(0.0, duration - 0.1))
         destination.parent.mkdir(parents=True, exist_ok=True)
         await self._run_command(
             [
                 self._ffmpeg_binary,
                 "-y",
-                "-ss",
-                f"{max(0.0, second_offset):.3f}",
                 "-i",
                 str(decoded_video),
+                "-ss",
+                f"{second_offset:.3f}",
                 "-frames:v",
                 "1",
                 "-q:v",
@@ -66,6 +75,8 @@ class FfmpegVideoProcessor:
                 str(destination),
             ],
         )
+        if not destination.is_file() or destination.stat().st_size == 0:
+            raise RuntimeError(f"ffmpeg did not produce a screenshot at {second_offset} seconds.")
         return destination
 
     async def probe_duration(self, video_path: Path) -> float:

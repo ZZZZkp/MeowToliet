@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time
-from datetime import timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from http import HTTPMethod
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,7 +18,7 @@ from pypetkitapi.exceptions import PetkitSessionError, PetkitSessionExpiredError
 from pypetkitapi.media import MediaCloud
 
 from meow_toilet.config import Settings
-from meow_toilet.domain.entities import PetKitDevice, PetKitMedia
+from meow_toilet.domain.entities import CleaningImage, PetKitDevice, PetKitMedia
 
 T = TypeVar("T")
 
@@ -85,6 +85,7 @@ class PetKitApiAdapter:
 
     async def list_devices(self) -> list[PetKitDevice]:
         async with self._lock:
+
             async def operation(client: PetKitClient) -> list[PetKitDevice]:
                 await client.get_devices_data()
                 devices = self._collect_devices(client)
@@ -95,39 +96,130 @@ class PetKitApiAdapter:
 
     async def list_media(self, device: PetKitDevice, source_day: str) -> list[PetKitMedia]:
         async with self._lock:
+
             async def operation(client: PetKitClient) -> list[PetKitMedia]:
                 if device.id not in self._device_entities:
                     await client.get_devices_data()
                     devices = self._collect_devices(client)
                     self._device_entities = {mapped.id: entity for mapped, entity in devices}
                 entity = await self._get_device_entity(device.id)
-                entity.device_records = await self._fetch_litter_records_for_day(
+                records = await self._fetch_litter_records_for_day(
                     client=client,
                     entity=entity,
                     source_day=source_day,
                 )
+                entity.device_records = [
+                    record
+                    for record in records
+                    if record.enum_event_type == "pet_out" and record.event_type == 10
+                ]
                 media_items = await client.media_manager.gather_all_media_from_cloud([entity])
                 result: list[PetKitMedia] = []
-                for media_cloud in media_items:
-                    if media_cloud.video is None:
+                clouds = {
+                    cloud.timestamp: cloud
+                    for cloud in media_items
+                    if getattr(cloud.event_type, "value", cloud.event_type) == "toileting"
+                }
+                for record in entity.device_records or []:
+                    if not record.event_id or record.timestamp is None:
                         continue
-                    mapped_media = self._map_media_cloud(
-                        media_cloud,
-                        source_day,
-                        pet_name=self._resolve_pet_name_for_media(
-                            media_cloud=media_cloud,
-                            records=entity.device_records or [],
+                    cloud = clouds.get(record.timestamp)
+                    images, errors = self._cleaning_images(record)
+                    mapped_media = PetKitMedia(
+                        id=record.event_id,
+                        device_id=device.id,
+                        started_at=datetime.fromtimestamp(
+                            record.timestamp, tz=ZoneInfo(self._timezone_name)
                         ),
+                        cover_url=record.preview,
+                        encrypted_download_url=cloud.video if cloud else None,
+                        source_day=source_day,
+                        pet_name=record.pet_name,
+                        raw_event_id=record.event_id,
+                        event_type="pet_out",
+                        cleaning_images=images,
+                        evidence_errors=errors,
+                        cleaning_listing_complete=record.sub_content is not None and not errors,
                     )
-                    self._media_cache[mapped_media.dedupe_key] = media_cloud
+                    if cloud:
+                        self._media_cache[mapped_media.dedupe_key] = cloud
                     result.append(mapped_media)
                 result.sort(key=lambda item: item.started_at)
                 return result
 
             return await self._run_with_session_recovery(operation)
 
+    @staticmethod
+    def _cleaning_images(record: LitterRecord) -> tuple[tuple[CleaningImage, ...], tuple[str, ...]]:
+        images = []
+        errors = []
+        if record.shit_pictures:
+            errors.append("存在未关联到清理子事件的照片")
+        for clean in record.sub_content or []:
+            if clean.enum_event_type != "clean_over":
+                continue
+            if not clean.event_id or clean.related_event != record.event_id:
+                errors.append("清理事件关联不明")
+                continue
+            for index, picture in enumerate(clean.shit_pictures or []):
+                url = picture.shit_picture
+                # A placeholder and its later upload have the same stable photo identity.
+                identity = f"{clean.event_id}:{index}"
+                image_id = hashlib.sha256(identity.encode()).hexdigest()[:24]
+                error = None
+                if not url:
+                    error = "清理图片尚未上传"
+                elif not picture.shit_aes_key:
+                    error = "清理图片缺少解密密钥"
+                images.append(
+                    CleaningImage(
+                        id=image_id,
+                        cleaning_event_id=clean.event_id,
+                        related_event=clean.related_event,
+                        order=index,
+                        url=url,
+                        aes_key=picture.shit_aes_key or "",
+                        captured_at=str(picture.created_at) if picture.created_at else None,
+                        error=error,
+                    )
+                )
+        return tuple(images), tuple(errors)
+
+    async def download_cleaning_image(
+        self, media: PetKitMedia, image: CleaningImage, destination: Path
+    ) -> Path:
+        async with self._lock:
+
+            async def operation(client: PetKitClient) -> Path:
+                if image.related_event != media.raw_event_id:
+                    raise ValueError("Cleaning image is not linked to this toileting event")
+                if not image.url or not image.aes_key:
+                    raise ValueError(image.error or "Cleaning image unavailable")
+                cloud = MediaCloud(
+                    event_id=image.id,
+                    event_type=RecordType.WASTE_CHECK,
+                    device_id=int(media.device_id),
+                    user_id=0,
+                    image=image.url,
+                    video=None,
+                    filepath="cleaning",
+                    aes_key=image.aes_key,
+                    timestamp=int(media.started_at.timestamp()),
+                )
+                return await self._download_cloud_media_file(
+                    client=client,
+                    cloud_media=cloud,
+                    destination=destination,
+                    media_type=MediaType.IMAGE,
+                    suffix=".jpg",
+                    missing_error="Cleaning image download/decryption failed",
+                )
+
+            return await self._run_with_session_recovery(operation)
+
     async def download_media(self, media: PetKitMedia, destination: Path) -> Path:
         async with self._lock:
+
             async def operation(client: PetKitClient) -> Path:
                 cloud_media = self._media_cache.get(media.dedupe_key)
                 if cloud_media is None and media.encrypted_download_url is not None:
@@ -158,6 +250,7 @@ class PetKitApiAdapter:
 
     async def download_cover_image(self, media: PetKitMedia, destination: Path) -> Path:
         async with self._lock:
+
             async def operation(client: PetKitClient) -> Path:
                 cloud_media = self._media_cache.get(media.dedupe_key)
                 if cloud_media is None:
@@ -191,6 +284,7 @@ class PetKitApiAdapter:
 
     async def get_fresh_cover_url(self, media: PetKitMedia) -> str | None:
         async with self._lock:
+
             async def operation(client: PetKitClient) -> str | None:
                 cloud_media = await self._refresh_cached_media(client, media)
                 if cloud_media is None:
@@ -221,7 +315,10 @@ class PetKitApiAdapter:
         media_items = await client.media_manager.gather_all_media_from_cloud([entity])
         matched_media: MediaCloud | None = None
         for media_cloud in media_items:
-            if media_cloud.video is None:
+            if (
+                media_cloud.video is None
+                or getattr(media_cloud.event_type, "value", media_cloud.event_type) != "toileting"
+            ):
                 continue
             mapped_media = self._map_media_cloud(
                 media_cloud,
@@ -232,7 +329,9 @@ class PetKitApiAdapter:
                 ),
             )
             self._media_cache[mapped_media.dedupe_key] = media_cloud
-            if mapped_media.dedupe_key == media.dedupe_key:
+            if mapped_media.dedupe_key == media.dedupe_key or media_cloud.timestamp == int(
+                media.started_at.timestamp()
+            ):
                 matched_media = media_cloud
         return matched_media
 
@@ -392,7 +491,6 @@ class PetKitApiAdapter:
         params = self._build_historical_record_params(
             device_id=int(entity.device_nfo.device_id),
             device_type=str(entity.device_nfo.device_type),
-            type_code=int(entity.device_nfo.type_code),
             source_day=source_day,
         )
         endpoint = LitterRecord.get_endpoint(str(entity.device_nfo.device_type))
@@ -406,7 +504,7 @@ class PetKitApiAdapter:
         if isinstance(response, dict) and isinstance(response.get("list"), list):
             response = response["list"]
         if not isinstance(response, list):
-            return []
+            raise ValueError("PetKit history response did not contain an event list.")
         return [LitterRecord(**item) for item in response]
 
     def _build_cloud_media_from_stored(self, media: PetKitMedia) -> MediaCloud:
@@ -494,7 +592,6 @@ class PetKitApiAdapter:
         *,
         device_id: int,
         device_type: str,
-        type_code: int,
         source_day: str,
     ) -> dict[str, int]:
         if device_type not in LITTER_WITH_CAMERA:
@@ -511,7 +608,7 @@ class PetKitApiAdapter:
         return {
             "timestamp": int(target_time.timestamp()),
             "deviceId": device_id,
-            "type": type_code,
+            "type": 0,  # Record category (pet_out), independent of device type_code.
         }
 
     @staticmethod

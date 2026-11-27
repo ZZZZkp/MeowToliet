@@ -1,13 +1,27 @@
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_engine, inspect, select, text
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Float,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from meow_toilet.domain.entities import (
+    EliminationStatus,
     EliminationType,
     JobStatus,
     MediaTask,
@@ -15,6 +29,14 @@ from meow_toilet.domain.entities import (
     PipelineOutcome,
     StaleRecoveryResult,
     SyncStatus,
+)
+from meow_toilet.services.evidence import (
+    backfill_review_task,
+    complete_analysis,
+    finalize_expired_review,
+    manual_review_outcome,
+    media_from_payload,
+    observe,
 )
 
 Base = declarative_base()
@@ -55,6 +77,7 @@ class MediaTaskRecord(Base):
     stool_shape_note = Column(Text(), nullable=True)
     confidence = Column(Float(), nullable=True)
     raw_summary = Column(Text(), nullable=True)
+    evidence_state = Column(Text(), nullable=True)
 
 
 class SqlAlchemyMediaTaskStore:
@@ -70,6 +93,7 @@ class SqlAlchemyMediaTaskStore:
         discovered_at: datetime,
         *,
         preview_path: Path | None = None,
+        fresh: bool = True,
     ) -> tuple[MediaTask, bool]:
         try:
             with self._session_factory.begin() as session:
@@ -77,7 +101,7 @@ class SqlAlchemyMediaTaskStore:
                     id=media.dedupe_key,
                     media_id=media.id,
                     device_id=media.device_id,
-                    media_started_at=media.started_at,
+                    media_started_at=media.started_at.astimezone(UTC),
                     cover_url=media.cover_url,
                     encrypted_download_url=media.encrypted_download_url,
                     source_day=media.source_day,
@@ -91,22 +115,28 @@ class SqlAlchemyMediaTaskStore:
                 session.add(record)
                 session.flush()
                 session.refresh(record)
+                self._observe(record, media, discovered_at, fresh=fresh)
                 return self._to_task(record), True
         except IntegrityError:
             with self._session_factory.begin() as session:
-                record = session.get(MediaTaskRecord, media.dedupe_key)
+                record = session.get(MediaTaskRecord, media.dedupe_key, with_for_update=True)
                 if record is None:
                     raise
-                self._refresh_media_fields(record, media, preview_path=preview_path)
+                if record.evidence_state:
+                    self._observe(record, media, discovered_at, fresh=fresh)
+                elif media.event_type != "pet_out":
+                    self._refresh_media_fields(record, media, preview_path=preview_path)
                 session.flush()
                 return self._to_task(record), False
 
     async def start_task(self, task_id: str, started_at: datetime) -> MediaTask | None:
         with self._session_factory.begin() as session:
-            record = session.get(MediaTaskRecord, task_id)
+            record = session.get(MediaTaskRecord, task_id, with_for_update=True)
             if record is None or record.status not in {
                 JobStatus.QUEUED.value,
                 JobStatus.FAILED.value,
+                JobStatus.MEDIA_FAILED.value,
+                JobStatus.WAITING.value,
             }:
                 return None
             return self._mark_running(record, started_at)
@@ -125,7 +155,8 @@ class SqlAlchemyMediaTaskStore:
                     MediaTaskRecord.discovered_at.asc(),
                     MediaTaskRecord.id.asc(),
                 )
-                .limit(1),
+                .limit(1)
+                .with_for_update(skip_locked=True),
                 execution_options={"populate_existing": True},
             ).scalar_one_or_none()
             if record is None:
@@ -134,8 +165,12 @@ class SqlAlchemyMediaTaskStore:
 
     async def start_feishu_sync(self, task_id: str, started_at: datetime) -> MediaTask | None:
         with self._session_factory.begin() as session:
-            record = session.get(MediaTaskRecord, task_id)
-            if record is None or record.status != JobStatus.SUCCEEDED.value:
+            record = session.get(MediaTaskRecord, task_id, with_for_update=True)
+            if record is None or record.status not in {
+                JobStatus.SUCCEEDED.value,
+                JobStatus.MEDIA_FAILED.value,
+                JobStatus.FAILED.value,
+            }:
                 return None
             if record.feishu_sync_status not in {
                 SyncStatus.PENDING.value,
@@ -148,7 +183,15 @@ class SqlAlchemyMediaTaskStore:
         with self._session_factory.begin() as session:
             record = session.execute(
                 select(MediaTaskRecord)
-                .where(MediaTaskRecord.status == JobStatus.SUCCEEDED.value)
+                .where(
+                    MediaTaskRecord.status.in_(
+                        (
+                            JobStatus.SUCCEEDED.value,
+                            JobStatus.MEDIA_FAILED.value,
+                            JobStatus.FAILED.value,
+                        )
+                    )
+                )
                 .where(MediaTaskRecord.feishu_sync_status == SyncStatus.PENDING.value)
                 .where(
                     (MediaTaskRecord.feishu_sync_next_attempt_at.is_(None))
@@ -159,7 +202,8 @@ class SqlAlchemyMediaTaskStore:
                     MediaTaskRecord.updated_at.asc(),
                     MediaTaskRecord.id.asc(),
                 )
-                .limit(1),
+                .limit(1)
+                .with_for_update(skip_locked=True),
                 execution_options={"populate_existing": True},
             ).scalar_one_or_none()
             if record is None:
@@ -173,26 +217,75 @@ class SqlAlchemyMediaTaskStore:
         outcome: PipelineOutcome,
     ) -> MediaTask:
         with self._session_factory.begin() as session:
-            record = session.get(MediaTaskRecord, task_id)
+            record = session.get(MediaTaskRecord, task_id, with_for_update=True)
             if record is None:
                 raise KeyError(f"Unknown task {task_id}.")
-            record.status = JobStatus.SUCCEEDED.value
-            record.updated_at = completed_at
-            record.finished_at = completed_at
-            record.last_error = None
-            record.screenshot_path = str(outcome.screenshot.path)
-            record.feishu_sync_status = SyncStatus.PENDING.value
-            record.feishu_sync_next_attempt_at = completed_at
-            record.feishu_sync_last_error = None
-            record.feishu_sync_last_error_kind = None
-            record.event_time = outcome.analysis.event_time
-            record.elimination_type = outcome.analysis.elimination_type.value
-            record.stool_score = outcome.analysis.stool_score
-            record.stool_shape_note = outcome.analysis.stool_shape_note
-            record.confidence = outcome.analysis.confidence
-            record.raw_summary = outcome.analysis.raw_summary
+            self._write_task_result(
+                record,
+                complete_analysis(
+                    self._to_task(record), replace(outcome, feishu_record_id=None), completed_at
+                ),
+            )
             session.flush()
             session.refresh(record)
+            return self._to_task(record)
+
+    async def prepare_manual_evidence_retry(self, task_id: str, now: datetime) -> MediaTask:
+        with self._session_factory.begin() as session:
+            record = session.get(MediaTaskRecord, task_id)
+            if record is None:
+                raise KeyError(task_id)
+            state = json.loads(record.evidence_state or "{}")
+            state["manual_retry"] = True
+            state.pop("analyzed_version", None)
+            record.evidence_state = json.dumps(state)
+            record.status = JobStatus.QUEUED.value
+            record.next_attempt_at = now
+            return self._to_task(record)
+
+    async def record_manual_review(
+        self,
+        task_id: str,
+        now: datetime,
+        status: EliminationStatus,
+        kind: EliminationType,
+        reason: str,
+        image_ids: tuple[str, ...],
+    ) -> MediaTask:
+        with self._session_factory.begin() as session:
+            record = session.get(MediaTaskRecord, task_id, with_for_update=True)
+            if record is None:
+                raise KeyError(task_id)
+            task = self._to_task(record)
+            outcome = manual_review_outcome(task, status, kind, reason, image_ids)
+            self._write_task_result(record, complete_analysis(task, outcome, now))
+            return self._to_task(record)
+
+    async def defer_evidence(
+        self, task_id: str, now: datetime, reason: str, *, missing: bool = False
+    ) -> MediaTask:
+        with self._session_factory.begin() as session:
+            record = session.get(MediaTaskRecord, task_id)
+            if record is None:
+                raise KeyError(task_id)
+            record.status = (
+                JobStatus.SUCCEEDED.value
+                if record.elimination_type
+                else JobStatus.MEDIA_FAILED.value
+                if missing
+                else JobStatus.WAITING.value
+            )
+            record.updated_at = now
+            record.last_error = reason
+            state = json.loads(record.evidence_state or "{}")
+            state["reconciliation"] = (
+                "expired"
+                if state.get("deadline") and now > datetime.fromisoformat(state["deadline"])
+                else "pending"
+            )
+            state["processing_reason"] = reason
+            record.evidence_state = json.dumps(state)
+            self._write_task_result(record, finalize_expired_review(self._to_task(record), now))
             return self._to_task(record)
 
     async def mark_failed(
@@ -208,7 +301,9 @@ class SqlAlchemyMediaTaskStore:
             record = session.get(MediaTaskRecord, task_id)
             if record is None:
                 raise KeyError(f"Unknown task {task_id}.")
-            record.status = JobStatus.QUEUED.value if next_attempt_at is not None else JobStatus.FAILED.value
+            record.status = (
+                JobStatus.QUEUED.value if next_attempt_at is not None else JobStatus.FAILED.value
+            )
             record.updated_at = failed_at
             record.finished_at = failed_at
             record.last_error = error
@@ -282,6 +377,26 @@ class SqlAlchemyMediaTaskStore:
             records = session.execute(statement).scalars().all()
             return [self._to_task(record) for record in records]
 
+    def queue_review_backfill(self, now: datetime, *, apply: bool) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        with self._session_factory.begin() as session:
+            statement = select(MediaTaskRecord).where(
+                MediaTaskRecord.status == JobStatus.SUCCEEDED.value,
+                MediaTaskRecord.evidence_state.is_not(None),
+            )
+            if apply:
+                statement = statement.with_for_update()
+            for record in session.scalars(statement):
+                task = self._to_task(record)
+                updated = backfill_review_task(task, now)
+                if updated is task:
+                    continue
+                key = f"{updated.occurrence.value}:{updated.elimination_type.value}"
+                counts[key] = counts.get(key, 0) + 1
+                if apply:
+                    self._write_task_result(record, updated)
+        return counts
+
     async def recover_stale_tasks(
         self,
         *,
@@ -289,12 +404,16 @@ class SqlAlchemyMediaTaskStore:
         recovered_at: datetime,
     ) -> StaleRecoveryResult:
         with self._session_factory.begin() as session:
-            analysis_records = session.execute(
-                select(MediaTaskRecord)
-                .where(MediaTaskRecord.status == JobStatus.RUNNING.value)
-                .where(MediaTaskRecord.last_attempt_started_at.is_not(None))
-                .where(MediaTaskRecord.last_attempt_started_at <= stale_before),
-            ).scalars().all()
+            analysis_records = (
+                session.execute(
+                    select(MediaTaskRecord)
+                    .where(MediaTaskRecord.status == JobStatus.RUNNING.value)
+                    .where(MediaTaskRecord.last_attempt_started_at.is_not(None))
+                    .where(MediaTaskRecord.last_attempt_started_at <= stale_before),
+                )
+                .scalars()
+                .all()
+            )
             for record in analysis_records:
                 record.status = JobStatus.QUEUED.value
                 record.updated_at = recovered_at
@@ -305,11 +424,15 @@ class SqlAlchemyMediaTaskStore:
                 record.last_error_kind = "stale_recovery"
                 record.next_attempt_at = recovered_at
 
-            feishu_records = session.execute(
-                select(MediaTaskRecord)
-                .where(MediaTaskRecord.feishu_sync_status == SyncStatus.RUNNING.value)
-                .where(MediaTaskRecord.updated_at <= stale_before),
-            ).scalars().all()
+            feishu_records = (
+                session.execute(
+                    select(MediaTaskRecord)
+                    .where(MediaTaskRecord.feishu_sync_status == SyncStatus.RUNNING.value)
+                    .where(MediaTaskRecord.updated_at <= stale_before),
+                )
+                .scalars()
+                .all()
+            )
             for record in feishu_records:
                 record.updated_at = recovered_at
                 record.feishu_sync_status = SyncStatus.PENDING.value
@@ -358,16 +481,24 @@ class SqlAlchemyMediaTaskStore:
             if "screenshot_path" not in existing_columns:
                 connection.execute(text("ALTER TABLE media_tasks ADD COLUMN screenshot_path TEXT"))
             if "feishu_sync_status" not in existing_columns:
-                connection.execute(text("ALTER TABLE media_tasks ADD COLUMN feishu_sync_status VARCHAR(32)"))
+                connection.execute(
+                    text("ALTER TABLE media_tasks ADD COLUMN feishu_sync_status VARCHAR(32)")
+                )
             if "feishu_sync_attempts" not in existing_columns:
                 connection.execute(
-                    text("ALTER TABLE media_tasks ADD COLUMN feishu_sync_attempts INTEGER DEFAULT 0"),
+                    text(
+                        "ALTER TABLE media_tasks ADD COLUMN feishu_sync_attempts INTEGER DEFAULT 0"
+                    ),
                 )
             if "feishu_sync_last_error" not in existing_columns:
-                connection.execute(text("ALTER TABLE media_tasks ADD COLUMN feishu_sync_last_error TEXT"))
+                connection.execute(
+                    text("ALTER TABLE media_tasks ADD COLUMN feishu_sync_last_error TEXT")
+                )
             if "feishu_sync_last_error_kind" not in existing_columns:
                 connection.execute(
-                    text("ALTER TABLE media_tasks ADD COLUMN feishu_sync_last_error_kind VARCHAR(64)"),
+                    text(
+                        "ALTER TABLE media_tasks ADD COLUMN feishu_sync_last_error_kind VARCHAR(64)"
+                    ),
                 )
             if "feishu_sync_next_attempt_at" not in existing_columns:
                 connection.execute(
@@ -383,14 +514,22 @@ class SqlAlchemyMediaTaskStore:
                         f"{self._datetime_column_type(connection.engine.dialect.name)}"
                     ),
                 )
+            if "evidence_state" not in existing_columns:
+                connection.execute(text("ALTER TABLE media_tasks ADD COLUMN evidence_state TEXT"))
             existing_indexes = {index["name"] for index in schema.get_indexes("media_tasks")}
             if "ix_media_tasks_next_attempt_at" not in existing_indexes:
                 connection.execute(
-                    text("CREATE INDEX ix_media_tasks_next_attempt_at ON media_tasks (next_attempt_at)"),
+                    text(
+                        "CREATE INDEX ix_media_tasks_next_attempt_at "
+                        "ON media_tasks (next_attempt_at)"
+                    ),
                 )
             if "ix_media_tasks_feishu_sync_status" not in existing_indexes:
                 connection.execute(
-                    text("CREATE INDEX ix_media_tasks_feishu_sync_status ON media_tasks (feishu_sync_status)"),
+                    text(
+                        "CREATE INDEX ix_media_tasks_feishu_sync_status "
+                        "ON media_tasks (feishu_sync_status)"
+                    ),
                 )
             if "ix_media_tasks_feishu_sync_next_attempt_at" not in existing_indexes:
                 connection.execute(
@@ -420,6 +559,43 @@ class SqlAlchemyMediaTaskStore:
         record.feishu_sync_next_attempt_at = None
         return self._to_task(record)
 
+    def _observe(
+        self, record: MediaTaskRecord, media: PetKitMedia, now: datetime, *, fresh: bool
+    ) -> None:
+        task = self._to_task(record)
+        updated = observe(task, media, now, fresh=fresh)
+        if updated.evidence_state:
+            self._refresh_media_fields(record, updated.media)
+            self._write_task_result(record, updated)
+            if updated.status == JobStatus.QUEUED:
+                record.next_attempt_at = now
+
+    @staticmethod
+    def _write_task_result(record: MediaTaskRecord, task: MediaTask) -> None:
+        record.evidence_state = json.dumps(task.evidence_state)
+        record.status = task.status.value
+        record.updated_at = task.updated_at
+        record.finished_at = task.finished_at
+        record.last_error = task.last_error
+        record.last_error_kind = task.last_error_kind
+        record.next_attempt_at = task.next_attempt_at
+        record.screenshot_path = str(task.screenshot_path) if task.screenshot_path else None
+        record.feishu_record_id = task.feishu_record_id
+        record.feishu_sync_status = (
+            task.feishu_sync_status.value if task.feishu_sync_status else None
+        )
+        record.feishu_sync_attempts = task.feishu_sync_attempts
+        record.feishu_synced_at = task.feishu_synced_at
+        record.feishu_sync_next_attempt_at = task.feishu_sync_next_attempt_at
+        record.feishu_sync_last_error = task.feishu_sync_last_error
+        record.feishu_sync_last_error_kind = task.feishu_sync_last_error_kind
+        record.event_time = task.event_time.astimezone(UTC) if task.event_time else None
+        record.elimination_type = task.elimination_type.value if task.elimination_type else None
+        record.stool_score = task.stool_score
+        record.stool_shape_note = task.stool_shape_note
+        record.confidence = task.confidence
+        record.raw_summary = task.raw_summary
+
     @staticmethod
     def _refresh_media_fields(
         record: MediaTaskRecord,
@@ -429,7 +605,7 @@ class SqlAlchemyMediaTaskStore:
     ) -> None:
         record.media_id = media.id
         record.device_id = media.device_id
-        record.media_started_at = media.started_at
+        record.media_started_at = media.started_at.astimezone(UTC)
         record.cover_url = media.cover_url
         record.encrypted_download_url = media.encrypted_download_url
         record.source_day = media.source_day
@@ -453,14 +629,17 @@ class SqlAlchemyMediaTaskStore:
                 feishu_sync_status = SyncStatus.FAILED
         return MediaTask(
             id=record.id,
-            media=PetKitMedia(
-                id=record.media_id,
-                device_id=record.device_id,
-                started_at=SqlAlchemyMediaTaskStore._coerce_datetime(record.media_started_at),
-                cover_url=record.cover_url,
-                encrypted_download_url=record.encrypted_download_url,
-                source_day=record.source_day,
-                pet_name=record.pet_name,
+            media=media_from_payload(
+                PetKitMedia(
+                    id=record.media_id,
+                    device_id=record.device_id,
+                    started_at=SqlAlchemyMediaTaskStore._coerce_datetime(record.media_started_at),
+                    cover_url=record.cover_url,
+                    encrypted_download_url=record.encrypted_download_url,
+                    source_day=record.source_day,
+                    pet_name=record.pet_name,
+                ),
+                (json.loads(record.evidence_state or "{}")).get("media", {}),
             ),
             status=JobStatus(record.status),
             discovered_at=SqlAlchemyMediaTaskStore._coerce_datetime(record.discovered_at),
@@ -471,7 +650,9 @@ class SqlAlchemyMediaTaskStore:
             next_attempt_at=SqlAlchemyMediaTaskStore._coerce_datetime(record.next_attempt_at),
             finished_at=SqlAlchemyMediaTaskStore._coerce_datetime(record.finished_at),
             preview_path=None if record.preview_path is None else Path(record.preview_path),
-            screenshot_path=None if record.screenshot_path is None else Path(record.screenshot_path),
+            screenshot_path=None
+            if record.screenshot_path is None
+            else Path(record.screenshot_path),
             feishu_record_id=record.feishu_record_id,
             feishu_sync_status=feishu_sync_status,
             feishu_sync_attempts=record.feishu_sync_attempts,
@@ -487,6 +668,7 @@ class SqlAlchemyMediaTaskStore:
             stool_shape_note=record.stool_shape_note,
             confidence=record.confidence,
             raw_summary=record.raw_summary,
+            evidence_state=json.loads(record.evidence_state or "{}"),
         )
 
     @staticmethod

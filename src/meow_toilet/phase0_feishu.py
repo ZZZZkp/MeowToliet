@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -58,7 +58,7 @@ async def _run(args: argparse.Namespace) -> int:
             screenshot_path = temp_root_path / "event.jpg"
             await video_processor.capture_cover_frame(
                 decoded_video=decoded_path,
-                second_offset=analysis.event_offset_seconds,
+                second_offset=analysis.capture_offset_seconds,
                 destination=screenshot_path,
             )
             kept_screenshot = Path(args.output_dir) / f"{target_media.id}.jpg"
@@ -69,7 +69,8 @@ async def _run(args: argparse.Namespace) -> int:
                 analysis=analysis,
                 screenshot=ScreenshotArtifact(
                     path=kept_screenshot,
-                    captured_at=analysis.event_time,
+                    captured_at=target_media.started_at
+                    + timedelta(seconds=analysis.capture_offset_seconds),
                 ),
             )
 

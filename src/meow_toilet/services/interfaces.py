@@ -6,6 +6,9 @@ from typing import Protocol
 
 from meow_toilet.domain.entities import (
     AnalysisResult,
+    CleaningImage,
+    EliminationStatus,
+    EliminationType,
     MediaTask,
     PetKitDevice,
     PetKitMedia,
@@ -26,9 +29,15 @@ class PetKitGateway(Protocol):
 
     async def download_cover_image(self, media: PetKitMedia, destination: Path) -> Path: ...
 
+    async def download_cleaning_image(
+        self, media: PetKitMedia, image: CleaningImage, destination: Path
+    ) -> Path: ...
+
 
 class VideoProcessor(Protocol):
     async def decode(self, encrypted_video: Path) -> Path: ...
+
+    async def probe_duration(self, video_path: Path) -> float: ...
 
     async def capture_cover_frame(
         self,
@@ -39,6 +48,21 @@ class VideoProcessor(Protocol):
 
 
 class VisionAnalyzer(Protocol):
+    async def verify_litter_evidence(
+        self,
+        media: PetKitMedia,
+        analysis: AnalysisResult,
+        screenshot: Path | None,
+    ) -> AnalysisResult: ...
+
+    async def analyze_litter_evidence(
+        self,
+        decoded_video: Path | None,
+        media: PetKitMedia,
+        *,
+        missing_reasons: tuple[str, ...] = (),
+    ) -> AnalysisResult: ...
+
     async def analyze_litter_video(
         self,
         decoded_video: Path,
@@ -51,7 +75,7 @@ class FeishuSink(Protocol):
         self,
         media: PetKitMedia,
         analysis: AnalysisResult,
-        screenshot: ScreenshotArtifact,
+        screenshot: ScreenshotArtifact | None,
         *,
         existing_record_id: str | None = None,
     ) -> str | None: ...
@@ -64,6 +88,7 @@ class MediaTaskStore(Protocol):
         discovered_at: datetime,
         *,
         preview_path: Path | None = None,
+        fresh: bool = True,
     ) -> tuple[MediaTask, bool]: ...
 
     async def start_task(self, task_id: str, started_at: datetime) -> MediaTask | None: ...
@@ -79,6 +104,22 @@ class MediaTaskStore(Protocol):
         task_id: str,
         completed_at: datetime,
         outcome: PipelineOutcome,
+    ) -> MediaTask: ...
+
+    async def prepare_manual_evidence_retry(self, task_id: str, now: datetime) -> MediaTask: ...
+
+    async def record_manual_review(
+        self,
+        task_id: str,
+        now: datetime,
+        status: EliminationStatus,
+        kind: EliminationType,
+        reason: str,
+        image_ids: tuple[str, ...],
+    ) -> MediaTask: ...
+
+    async def defer_evidence(
+        self, task_id: str, now: datetime, reason: str, *, missing: bool = False
     ) -> MediaTask: ...
 
     async def mark_failed(

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from meow_toilet.adapters.feishu import FeishuBitableSink
 from meow_toilet.adapters.gemini import GeminiAnalyzer
 from meow_toilet.adapters.petkit import PetKitApiAdapter
 from meow_toilet.adapters.video import FfmpegVideoProcessor
 from meow_toilet.config import Settings, get_settings
-from meow_toilet.domain.entities import MediaTask, SchedulerPollResult
+from meow_toilet.domain.entities import JobStatus, MediaTask, SchedulerPollResult, SyncStatus
 from meow_toilet.scheduler.service import PetKitPollingScheduler
 from meow_toilet.services.artifacts import PersistentArtifactStore
 from meow_toilet.services.feishu_sync import FeishuSyncService
@@ -39,6 +40,7 @@ class ManualOperationsService:
             artifact_store=PersistentArtifactStore(settings.screenshot_root, settings.preview_root),
             dispatcher=self._dispatcher,
             device_ids=settings.petkit_device_id_list,
+            timezone_name=settings.app_timezone,
         )
         try:
             return await scheduler.poll(source_day=source_day)
@@ -55,6 +57,31 @@ class ManualOperationsService:
     async def process_task(self, task_id: str) -> MediaTask | None:
         worker, closers = self._build_worker()
         try:
+            task = await self._task_store.get_task(task_id)
+            if (
+                task
+                and task.evidence_state
+                and task.status != JobStatus.RUNNING
+                and task.feishu_sync_status
+                not in {SyncStatus.PENDING, SyncStatus.FAILED, SyncStatus.RUNNING}
+            ):
+                settings = self._settings_provider()
+                petkit = closers[0]
+                devices = await petkit.list_devices()
+                device = next((d for d in devices if d.id == task.media.device_id), None)
+                if device:
+                    events = await petkit.list_media(device, task.media.source_day)
+                    fresh = next((m for m in events if m.dedupe_key == task.id), task.media)
+                    scheduler = PetKitPollingScheduler(
+                        petkit=petkit,
+                        task_store=self._task_store,
+                        artifact_store=PersistentArtifactStore(
+                            settings.screenshot_root, settings.preview_root
+                        ),
+                    )
+                    fresh = await scheduler._persist_cleaning_images(fresh, task)
+                    await self._task_store.enqueue_media(fresh, datetime.now(UTC))
+                await self._task_store.prepare_manual_evidence_retry(task_id, datetime.now(UTC))
             return await worker.process_task(task_id)
         finally:
             await self._close_resources(*closers)

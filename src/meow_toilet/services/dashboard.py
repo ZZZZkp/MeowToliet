@@ -14,12 +14,14 @@ from zoneinfo import ZoneInfo
 from meow_toilet.config import Settings, get_settings
 from meow_toilet.domain.entities import (
     DashboardSnapshot,
+    EliminationStatus,
     IntegrationSnapshot,
     JobStatus,
     MediaTask,
     QueueSnapshot,
 )
 from meow_toilet.scheduler.service import SchedulerHeartbeat, build_heartbeat
+from meow_toilet.services.artifacts import PersistentArtifactStore
 from meow_toilet.services.interfaces import MediaTaskStore, PetKitGateway, VideoProcessor
 
 DASHBOARD_DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -60,11 +62,22 @@ class DashboardSnapshotService:
         self._heartbeat_provider = heartbeat_provider
         self._now_provider = now_provider
 
-    async def build_snapshot(self, *, recent_limit: int = 8) -> DashboardSnapshot:
+    async def build_snapshot(
+        self, *, recent_limit: int = 8, pending_only: bool = False, offset: int = 0
+    ) -> DashboardSnapshot:
         settings = self._settings_provider()
         heartbeat = self._heartbeat_provider()
         all_tasks = await self._task_store.list_tasks()
-        recent_tasks = all_tasks[:recent_limit]
+        matching = (
+            [
+                task
+                for task in all_tasks
+                if task.evidence_state and task.occurrence == EliminationStatus.PENDING
+            ]
+            if pending_only
+            else all_tasks
+        )
+        recent_tasks = matching[offset : offset + recent_limit]
 
         return DashboardSnapshot(
             generated_at=self._now_provider(),
@@ -79,15 +92,18 @@ class DashboardSnapshotService:
                 running=sum(task.status == JobStatus.RUNNING for task in all_tasks),
                 succeeded=sum(task.status == JobStatus.SUCCEEDED for task in all_tasks),
                 failed=sum(task.status == JobStatus.FAILED for task in all_tasks),
+                waiting=sum(task.status == JobStatus.WAITING for task in all_tasks),
+                media_failed=sum(task.status == JobStatus.MEDIA_FAILED for task in all_tasks),
             ),
             poll_interval_seconds=heartbeat.poll_interval_seconds,
             check_interval_seconds=heartbeat.check_interval_seconds,
             recent_tasks=recent_tasks,
+            has_more=offset + recent_limit < len(matching),
         )
 
 
 class DashboardMediaService:
-    """为看板提供数据库驱动的本地预览图读取能力。"""
+    """为看板优先提供识别截图，并回退到本地预览图。"""
 
     def __init__(
         self,
@@ -105,14 +121,28 @@ class DashboardMediaService:
         task = await self._task_store.get_task(task_id)
         if task is None:
             return None
-        if task.preview_path is None or not task.preview_path.exists():
-            return self._build_placeholder(task_id=task.id, device_id=task.media.device_id)
+        for path in (task.screenshot_path, task.preview_path):
+            if path is None or not path.is_file():
+                continue
+            content = path.read_bytes()
+            media_type = self._detect_image_media_type(content=content, response_media_type=None)
+            if media_type is not None:
+                return content, media_type
+        return self._build_placeholder(task_id=task.id, device_id=task.media.device_id)
 
-        content = task.preview_path.read_bytes()
-        media_type = self._detect_image_media_type(content=content, response_media_type=None)
-        if media_type is None:
-            return self._build_placeholder(task_id=task.id, device_id=task.media.device_id)
-        return content, media_type
+    async def load_cleaning_asset(self, task_id: str, image_id: str) -> tuple[bytes, str] | None:
+        task = await self._task_store.get_task(task_id)
+        if task is None:
+            return None
+        for image in task.media.cleaning_images:
+            if image.id == image_id and image.local_path:
+                path = Path(image.local_path)
+                if path.is_file():
+                    content = path.read_bytes()
+                    mime = self._detect_image_media_type(content, None)
+                    if mime:
+                        return content, mime
+        return None
 
     @staticmethod
     def _detect_image_media_type(content: bytes, response_media_type: str | None) -> str | None:
@@ -187,6 +217,7 @@ class DashboardVideoService:
         petkit: PetKitGateway,
         video_processor: VideoProcessor,
         cache_root: Path,
+        artifact_store: PersistentArtifactStore | None = None,
         retention: timedelta = DEFAULT_VIDEO_RETENTION,
         now_provider: Callable[[], datetime] = _utc_now,
     ) -> None:
@@ -194,6 +225,7 @@ class DashboardVideoService:
         self._petkit = petkit
         self._video_processor = video_processor
         self._cache_root = cache_root
+        self._artifact_store = artifact_store
         self._retention = retention
         self._now_provider = now_provider
         self._locks: dict[str, asyncio.Lock] = {}
@@ -218,6 +250,10 @@ class DashboardVideoService:
         task = await self._task_store.get_task(task_id)
         if task is None:
             return None
+        if self._artifact_store is not None:
+            retained = self._artifact_store.load_review_video(task.media, self._now_provider())
+            if retained is not None:
+                return DashboardVideoAsset(retained, "video/mp4", task.media.started_at)
 
         lock = self._locks.setdefault(task_id, asyncio.Lock())
         async with lock:

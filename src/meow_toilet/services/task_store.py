@@ -6,12 +6,20 @@ from datetime import datetime
 from pathlib import Path
 
 from meow_toilet.domain.entities import (
+    EliminationStatus,
+    EliminationType,
     JobStatus,
     MediaTask,
     PetKitMedia,
     PipelineOutcome,
     StaleRecoveryResult,
     SyncStatus,
+)
+from meow_toilet.services.evidence import (
+    complete_analysis,
+    finalize_expired_review,
+    manual_review_outcome,
+    observe,
 )
 
 
@@ -26,15 +34,18 @@ class InMemoryMediaTaskStore:
         discovered_at: datetime,
         *,
         preview_path: Path | None = None,
+        fresh: bool = True,
     ) -> tuple[MediaTask, bool]:
         async with self._lock:
             existing = self._tasks.get(media.dedupe_key)
             if existing is not None:
                 updated = replace(
                     existing,
-                    media=media,
+                    media=existing.media if media.event_type == "pet_out" else media,
                     preview_path=preview_path or existing.preview_path,
                 )
+                if existing.evidence_state:
+                    updated = observe(updated, media, discovered_at, fresh=fresh)
                 self._tasks[existing.id] = updated
                 return updated, False
 
@@ -47,6 +58,7 @@ class InMemoryMediaTaskStore:
                 next_attempt_at=discovered_at,
                 preview_path=preview_path,
             )
+            task = observe(task, media, discovered_at, fresh=fresh)
             self._tasks[task.id] = task
             return task, True
 
@@ -59,7 +71,11 @@ class InMemoryMediaTaskStore:
                     if task.status == JobStatus.QUEUED
                     and (task.next_attempt_at is None or task.next_attempt_at <= started_at)
                 ),
-                key=lambda task: (task.next_attempt_at or task.discovered_at, task.discovered_at, task.id),
+                key=lambda task: (
+                    task.next_attempt_at or task.discovered_at,
+                    task.discovered_at,
+                    task.id,
+                ),
             )
             if not queued_tasks:
                 return None
@@ -70,14 +86,23 @@ class InMemoryMediaTaskStore:
     async def start_task(self, task_id: str, started_at: datetime) -> MediaTask | None:
         async with self._lock:
             task = self._tasks.get(task_id)
-            if task is None or task.status not in {JobStatus.QUEUED, JobStatus.FAILED}:
+            if task is None or task.status not in {
+                JobStatus.QUEUED,
+                JobStatus.FAILED,
+                JobStatus.MEDIA_FAILED,
+                JobStatus.WAITING,
+            }:
                 return None
             return self._start_task(task, started_at)
 
     async def start_feishu_sync(self, task_id: str, started_at: datetime) -> MediaTask | None:
         async with self._lock:
             task = self._tasks.get(task_id)
-            if task is None or task.status != JobStatus.SUCCEEDED:
+            if task is None or task.status not in {
+                JobStatus.SUCCEEDED,
+                JobStatus.MEDIA_FAILED,
+                JobStatus.FAILED,
+            }:
                 return None
             if task.feishu_sync_status not in {SyncStatus.PENDING, SyncStatus.FAILED}:
                 return None
@@ -89,7 +114,8 @@ class InMemoryMediaTaskStore:
                 (
                     task
                     for task in self._tasks.values()
-                    if task.status == JobStatus.SUCCEEDED
+                    if task.status
+                    in {JobStatus.SUCCEEDED, JobStatus.MEDIA_FAILED, JobStatus.FAILED}
                     and task.feishu_sync_status == SyncStatus.PENDING
                     and (
                         task.feishu_sync_next_attempt_at is None
@@ -127,28 +153,7 @@ class InMemoryMediaTaskStore:
     ) -> MediaTask:
         async with self._lock:
             task = self._tasks[task_id]
-            updated = replace(
-                task,
-                status=JobStatus.SUCCEEDED,
-                updated_at=completed_at,
-                finished_at=completed_at,
-                preview_path=task.preview_path,
-                screenshot_path=outcome.screenshot.path,
-                feishu_record_id=outcome.feishu_record_id,
-                feishu_sync_status=SyncStatus.PENDING,
-                feishu_sync_next_attempt_at=completed_at,
-                feishu_sync_last_error=None,
-                feishu_sync_last_error_kind=None,
-                event_time=outcome.analysis.event_time,
-                elimination_type=outcome.analysis.elimination_type,
-                stool_score=outcome.analysis.stool_score,
-                stool_shape_note=outcome.analysis.stool_shape_note,
-                confidence=outcome.analysis.confidence,
-                raw_summary=outcome.analysis.raw_summary,
-                last_error=None,
-                last_error_kind=None,
-                next_attempt_at=None,
-            )
+            updated = complete_analysis(task, outcome, completed_at)
             self._tasks[task_id] = updated
             return updated
 
@@ -164,6 +169,61 @@ class InMemoryMediaTaskStore:
         )
         self._tasks[task.id] = updated
         return updated
+
+    async def prepare_manual_evidence_retry(self, task_id: str, now: datetime) -> MediaTask:
+        async with self._lock:
+            task = self._tasks[task_id]
+            state = {**task.evidence_state, "manual_retry": True}
+            state.pop("analyzed_version", None)
+            task = replace(task, status=JobStatus.QUEUED, next_attempt_at=now, evidence_state=state)
+            self._tasks[task_id] = task
+            return task
+
+    async def record_manual_review(
+        self,
+        task_id: str,
+        now: datetime,
+        status: EliminationStatus,
+        kind: EliminationType,
+        reason: str,
+        image_ids: tuple[str, ...],
+    ) -> MediaTask:
+        async with self._lock:
+            task = self._tasks[task_id]
+            outcome = manual_review_outcome(task, status, kind, reason, image_ids)
+            updated = complete_analysis(task, outcome, now)
+            self._tasks[task_id] = updated
+            return updated
+
+    async def defer_evidence(
+        self, task_id: str, now: datetime, reason: str, *, missing: bool = False
+    ) -> MediaTask:
+        async with self._lock:
+            task = self._tasks[task_id]
+            state = {
+                **task.evidence_state,
+                "reconciliation": (
+                    "expired"
+                    if task.evidence_state.get("deadline")
+                    and now > datetime.fromisoformat(task.evidence_state["deadline"])
+                    else "pending"
+                ),
+                "processing_reason": reason,
+            }
+            updated = replace(
+                task,
+                updated_at=now,
+                last_error=reason,
+                evidence_state=state,
+                status=JobStatus.SUCCEEDED
+                if task.elimination_type
+                else JobStatus.MEDIA_FAILED
+                if missing
+                else JobStatus.WAITING,
+            )
+            updated = finalize_expired_review(updated, now)
+            self._tasks[task_id] = updated
+            return updated
 
     async def mark_failed(
         self,
@@ -266,7 +326,9 @@ class InMemoryMediaTaskStore:
                         status=JobStatus.QUEUED,
                         updated_at=recovered_at,
                         finished_at=recovered_at,
-                        last_error="Recovered stale running analysis task after worker interruption.",
+                        last_error=(
+                            "Recovered stale running analysis task after worker interruption."
+                        ),
                         last_error_kind="stale_recovery",
                         next_attempt_at=recovered_at,
                     )

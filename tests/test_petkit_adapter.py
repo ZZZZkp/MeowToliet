@@ -25,14 +25,13 @@ def test_build_historical_record_params_uses_requested_local_day() -> None:
     params = adapter._build_historical_record_params(
         device_id=123,
         device_type="t6",
-        type_code=9,
         source_day="2026-04-08",
     )
 
     expected = int(
         datetime(2026, 4, 8, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp(),
     )
-    assert params == {"timestamp": expected, "deviceId": 123, "type": 9}
+    assert params == {"timestamp": expected, "deviceId": 123, "type": 0}
 
 
 def test_map_media_cloud_keeps_cover_and_event_metadata() -> None:
@@ -190,6 +189,9 @@ def test_download_media_can_reload_target_media_when_local_cache_is_empty(
     monkeypatch.setattr(petkit_module, "DownloadDecryptMedia", FakeDownloader)
 
     async def run_test() -> None:
+        from dataclasses import replace
+        nonlocal media
+        media = replace(media, encrypted_download_url=None)
         destination = tmp_path / "video.mp4"
         result = await adapter.download_media(media, destination)
 
@@ -284,6 +286,9 @@ def test_download_media_raises_clear_error_when_target_media_cannot_be_reloaded(
     )
 
     async def run_test() -> None:
+        from dataclasses import replace
+        nonlocal media
+        media = replace(media, encrypted_download_url=None)
         destination = tmp_path / "video.mp4"
         try:
             await adapter.download_media(media, destination)
@@ -468,7 +473,9 @@ def test_list_media_retries_once_after_session_expired(monkeypatch) -> None:
         fetch_calls += 1
         if fetch_calls == 1:
             raise PetkitSessionExpiredError("Session expired")
-        return [SimpleNamespace(timestamp=1775777657, pet_name="翠饼")]
+        return [SimpleNamespace(timestamp=1775777657, pet_name="翠饼",
+                  event_id="108228_1775777657", enum_event_type="pet_out", event_type=10,
+                      preview=None, sub_content=[], shit_pictures=None)]
 
     monkeypatch.setattr(adapter, "_ensure_client", fake_ensure_client)
     monkeypatch.setattr(adapter, "_fetch_litter_records_for_day", fake_fetch_litter_records_for_day)

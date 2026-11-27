@@ -52,7 +52,7 @@ async def _run(args: argparse.Namespace) -> int:
             screenshot_path = temp_root_path / "event.jpg"
             await video_processor.capture_cover_frame(
                 decoded_video=decoded_path,
-                second_offset=analysis.event_offset_seconds,
+                second_offset=analysis.capture_offset_seconds,
                 destination=screenshot_path,
             )
             kept_screenshot = Path(args.output_dir) / f"{target_media.id}.jpg"
@@ -67,6 +67,7 @@ async def _run(args: argparse.Namespace) -> int:
                     "source_day": args.source_day,
                     "event_time": analysis.event_time.isoformat(),
                     "event_offset_seconds": analysis.event_offset_seconds,
+                    "screenshot_offset_seconds": analysis.screenshot_offset_seconds,
                     "elimination_type": analysis.elimination_type.value,
                     "stool_score": analysis.stool_score,
                     "stool_shape_note": analysis.stool_shape_note,

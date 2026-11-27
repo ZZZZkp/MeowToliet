@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import pytest
 
 from meow_toilet.config import Settings
 from meow_toilet.domain.entities import (
@@ -12,6 +15,7 @@ from meow_toilet.domain.entities import (
     MediaTask,
     PetKitMedia,
     PipelineOutcome,
+    PipelineRequest,
     ScreenshotArtifact,
 )
 from meow_toilet.scheduler.service import SchedulerHeartbeat
@@ -191,6 +195,43 @@ def test_dashboard_media_service_reads_persisted_preview_from_database(tmp_path:
         content, media_type = asset
         assert content == b"\xff\xd8\xff\xe0fake-jpeg"
         assert media_type == "image/jpeg"
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize("screenshot_state", ["valid", "missing", "invalid"])
+def test_dashboard_prefers_analysis_screenshot_and_falls_back_to_preview(
+    tmp_path: Path,
+    screenshot_state: str,
+) -> None:
+    async def run_test() -> None:
+        started_at = datetime(2026, 4, 9, 10, 0, tzinfo=UTC)
+        media = PetKitMedia(
+            id="screenshot",
+            device_id="device",
+            started_at=started_at,
+            cover_url=None,
+            encrypted_download_url=None,
+            source_day="2026-04-09",
+        )
+        preview = tmp_path / "preview.jpg"
+        preview.write_bytes(b"\xff\xd8\xffpreview")
+        screenshot = tmp_path / "screenshot.jpg"
+        if screenshot_state != "missing":
+            screenshot.write_bytes(
+                b"\xff\xd8\xffscreenshot" if screenshot_state == "valid" else b"invalid",
+            )
+        store = InMemoryMediaTaskStore()
+        await store.enqueue_media(media, discovered_at=started_at, preview_path=preview)
+        outcome = await SuccessfulPipeline().run(PipelineRequest(media=media))
+        await store.mark_succeeded(
+            media.dedupe_key,
+            completed_at=started_at,
+            outcome=replace(outcome, screenshot=ScreenshotArtifact(screenshot, started_at)),
+        )
+        asset = await DashboardMediaService(task_store=store).load_cover_asset(media.dedupe_key)
+        expected = screenshot.read_bytes() if screenshot_state == "valid" else preview.read_bytes()
+        assert asset == (expected, "image/jpeg")
 
     asyncio.run(run_test())
 

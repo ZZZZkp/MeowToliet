@@ -304,7 +304,7 @@ def test_dashboard_page_renders_cache_busting_cover_url_and_fallback_metadata() 
         assert "事件时间 2026-04-10 15:55:12" in response.text
         assert "飞书重试 2026-04-10 16:05:00" in response.text
         assert "猫 翠饼" in response.text
-        assert "查看 Gemini 摘要" in response.text
+        assert "查看鉴定依据" in response.text
         assert "Gemini says this looks like a short pee event." in response.text
         assert "buildCoverPlaceholder" in response.text
         assert "openTaskPlayer" in response.text

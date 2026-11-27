@@ -6,6 +6,7 @@ from meow_toilet.adapters.petkit import PetKitApiAdapter
 from meow_toilet.adapters.video import FfmpegVideoProcessor
 from meow_toilet.config import get_settings
 from meow_toilet.runtime import create_job_dispatcher, create_task_store
+from meow_toilet.services.artifacts import PersistentArtifactStore
 from meow_toilet.services.dashboard import (
     DashboardMediaService,
     DashboardSnapshotService,
@@ -41,6 +42,7 @@ def get_dashboard_video_service() -> DashboardVideoService:
         petkit=PetKitApiAdapter.from_settings(settings),
         video_processor=FfmpegVideoProcessor(),
         cache_root=settings.temp_media_root / "dashboard_videos",
+        artifact_store=PersistentArtifactStore(settings.screenshot_root, settings.preview_root),
     )
 
 

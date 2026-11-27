@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
+import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-import re
-import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -12,7 +13,12 @@ import httpx
 import structlog
 
 from meow_toilet.config import Settings
-from meow_toilet.domain.entities import AnalysisResult, PetKitMedia, ScreenshotArtifact
+from meow_toilet.domain.entities import (
+    AnalysisResult,
+    EliminationStatus,
+    PetKitMedia,
+    ScreenshotArtifact,
+)
 from meow_toilet.errors import ExternalServiceError
 
 FIELD_NAME_ALIASES: dict[str, tuple[str, ...]] = {
@@ -21,10 +27,12 @@ FIELD_NAME_ALIASES: dict[str, tuple[str, ...]] = {
     "event_time": ("时间", "Event Time", "事件时间"),
     "pet_name": ("猫", "Pet Name", "宠物名称"),
     "elimination_type": ("排泄类型", "Elimination Type", "如厕类型"),
+    "elimination_status": ("排泄确认状态",),
     "stool_score": ("大便评分", "Stool Score", "便便评分"),
     "stool_shape_note": ("大便描述", "Stool Shape Note", "便便描述"),
     "confidence": ("置信度", "Confidence"),
     "raw_summary": ("原始总结", "Raw Summary", "分析摘要"),
+    "cleaning_images": ("清理图片",),
     "screenshot": ("大便照片", "Screenshot", "截图"),
     "source_day": ("来源日期", "Source Day", "源日期"),
 }
@@ -33,8 +41,9 @@ SINGLE_SELECT_VALUE_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "elimination_type": {
         "poop": ("大便", "便便", "poop"),
         "pee": ("小便", "尿尿", "尿", "pee"),
-        "both": ("大小便", "混合", "both"),
-        "unknown": ("看不清", "未知", "unknown"),
+        "both": ("大小便都有", "大小便", "混合", "both"),
+        "none": ("未见排泄", "none"),
+        "unknown": ("无法判断", "看不清", "未知", "unknown"),
     },
 }
 
@@ -79,7 +88,11 @@ class FeishuBitableSink:
         self._app_secret = app_secret
         self._app_token = app_token
         self._table_id = table_id
-        self._field_mapping = field_mapping
+        self._field_mapping = {
+            **field_mapping,
+            "cleaning_images": "清理图片",
+            "elimination_status": "排泄确认状态",
+        }
         self._client = client or httpx.AsyncClient(timeout=120.0)
         self._owns_client = client is None
         self._resolved_field_mapping: dict[str, FeishuField | None] | None = None
@@ -103,24 +116,86 @@ class FeishuBitableSink:
         self,
         media: PetKitMedia,
         analysis: AnalysisResult,
-        screenshot: ScreenshotArtifact,
+        screenshot: ScreenshotArtifact | None,
         *,
         existing_record_id: str | None = None,
     ) -> str | None:
         tenant_token = await self._get_tenant_access_token()
         resolved_mapping = await self._resolve_field_mapping(tenant_access_token=tenant_token)
-        screenshot_upload = await self._upload_media(
-            file_path=screenshot.path,
-            tenant_access_token=tenant_token,
-            parent_type="bitable_image",
-        )
+        negative = analysis.elimination_status == EliminationStatus.NO_ELIMINATION
+        record_id = existing_record_id
+        if negative and not record_id:
+            record_id = await self._find_existing_record_id(
+                media_id=media.id,
+                media_field=resolved_mapping.get("media_id"),
+                tenant_access_token=tenant_token,
+            )
+            if not record_id:
+                return None
+        if media.event_type == "pet_out":
+            resolved_mapping = await self._ensure_joint_schema(tenant_token, resolved_mapping)
+            if analysis.elimination_status is not None:
+                resolved_mapping = await self._ensure_occurrence_field(
+                    tenant_token, resolved_mapping
+                )
+        screenshot_token = None
+        if screenshot is not None:
+            uploaded = await self._upload_media(
+                file_path=screenshot.path,
+                tenant_access_token=tenant_token,
+                parent_type="bitable_image",
+            )
+            screenshot_token = uploaded.file_token
         fields = self._build_fields(
             media=media,
             analysis=analysis,
             mapping=resolved_mapping,
-            screenshot_token=screenshot_upload.file_token,
+            screenshot_token=screenshot_token,
         )
-        record_id = existing_record_id or await self._find_existing_record_id(
+        if media.event_type == "pet_out":
+            tokens = []
+            for image in media.cleaning_images:
+                if (
+                    image.local_path
+                    and Path(image.local_path).is_file()
+                    and not negative
+                    and (
+                        analysis.elimination_status != EliminationStatus.CONFIRMED
+                        or image.id in analysis.cleaning_image_ids
+                    )
+                ):
+                    uploaded = await self._upload_media(
+                        file_path=Path(image.local_path),
+                        tenant_access_token=tenant_token,
+                        parent_type="bitable_image",
+                    )
+                    tokens.append({"file_token": uploaded.file_token})
+            self._set_field(
+                fields,
+                resolved_mapping.get("cleaning_images"),
+                tokens,
+                logical_name="cleaning_images",
+            )
+            # Retain reasons even when an older table has no summary column.
+            note_field = resolved_mapping.get("stool_shape_note")
+            if note_field:
+                source = {
+                    "video_and_images": "视频与图片",
+                    "video_only": "仅视频",
+                    "images_only": "仅图片",
+                }.get(analysis.evidence_source, "")
+                fields[note_field.field_name] = "；".join(
+                    filter(
+                        None,
+                        [
+                            analysis.stool_shape_note,
+                            source,
+                            analysis.raw_summary,
+                            *analysis.missing_reasons,
+                        ],
+                    )
+                )
+        record_id = record_id or await self._find_existing_record_id(
             media_id=media.id,
             media_field=resolved_mapping.get("media_id"),
             tenant_access_token=tenant_token,
@@ -132,6 +207,161 @@ class FeishuBitableSink:
                 tenant_access_token=tenant_token,
             )
         return await self._create_record(fields=fields, tenant_access_token=tenant_token)
+
+    async def _ensure_occurrence_field(
+        self, token: str, mapping: dict[str, FeishuField | None]
+    ) -> dict[str, FeishuField | None]:
+        field = mapping.get("elimination_status")
+        if field is not None:
+            if field.type_id != 3:
+                raise ValueError("飞书排泄确认状态必须是单选字段")
+            return mapping
+        response = await self._request(
+            operation="create_occurrence_field",
+            method="POST",
+            url=f"{self._table_url}/fields",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "field_name": "排泄确认状态",
+                "type": 3,
+                "property": {"options": [{"name": status.label} for status in EliminationStatus]},
+            },
+        )
+        payload = self._parse_json_response(response, operation="create_occurrence_field")
+        if payload.get("code") != 0:
+            raise self._business_error(
+                operation="create_occurrence_field", payload=payload, response=response
+            )
+        self._resolved_field_mapping = None
+        return await self._resolve_field_mapping(tenant_access_token=token)
+
+    @property
+    def _table_url(self) -> str:
+        return (
+            "https://open.feishu.cn/open-apis/bitable/v1/apps/"
+            f"{self._app_token}/tables/{self._table_id}"
+        )
+
+    async def ensure_occurrence_views(self) -> None:
+        token = await self._get_tenant_access_token()
+        mapping = await self._resolve_field_mapping(tenant_access_token=token)
+        field = (await self._ensure_occurrence_field(token, mapping)).get("elimination_status")
+        if field is None:
+            raise ValueError("飞书未返回排泄确认状态字段")
+        options = {item.name: item.option_id for item in field.options}
+        views: dict[str, str] = {}
+        page_token = None
+        while True:
+            params = {"page_size": 100}
+            if page_token:
+                params["page_token"] = page_token
+            data = await self._view_request(token, "GET", "", params=params)
+            for item in data.get("items") or []:
+                views[item["view_name"]] = item["view_id"]
+            page_token = data.get("page_token")
+            if not data.get("has_more") or not page_token:
+                break
+        for name, status in (
+            ("正式排泄记录", EliminationStatus.CONFIRMED),
+            ("是否排泄待复核", EliminationStatus.PENDING),
+        ):
+            view_id = views.get(name)
+            if not view_id:
+                data = await self._view_request(
+                    token, "POST", "", json={"view_name": name, "view_type": "grid"}
+                )
+                view_id = data["view"]["view_id"]
+            await self._view_request(
+                token,
+                "PATCH",
+                f"/{view_id}",
+                json={
+                    "property": {
+                        "filter_info": {
+                            "conjunction": "and",
+                            "conditions": [
+                                {
+                                    "field_id": field.field_id,
+                                    "field_type": field.type_id,
+                                    "operator": "is",
+                                    "value": json.dumps([options[status.label]]),
+                                }
+                            ],
+                        }
+                    },
+                },
+            )
+
+    async def _view_request(
+        self, token: str, method: str, suffix: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        operation = f"views_{method.lower()}"
+        response = await self._request(
+            operation=operation,
+            method=method,
+            url=f"{self._table_url}/views{suffix}",
+            headers={"Authorization": f"Bearer {token}"},
+            **kwargs,
+        )
+        payload = self._parse_json_response(response, operation=operation)
+        if payload.get("code") != 0:
+            raise self._business_error(operation=operation, payload=payload, response=response)
+        return payload.get("data") or {}
+
+    async def _ensure_joint_schema(
+        self, token: str, mapping: dict[str, FeishuField | None]
+    ) -> dict[str, FeishuField | None]:
+        headers = {"Authorization": f"Bearer {token}"}
+        base = (
+            f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
+            f"{self._app_token}/tables/{self._table_id}/fields"
+        )
+        cleaning = mapping.get("cleaning_images")
+        if cleaning is None:
+            response = await self._request(
+                operation="create_cleaning_field",
+                method="POST",
+                url=base,
+                headers=headers,
+                json={"field_name": "清理图片", "type": 17},
+            )
+            payload = self._parse_json_response(response, operation="create_cleaning_field")
+            if payload.get("code") != 0:
+                raise self._business_error(
+                    operation="create_cleaning_field", payload=payload, response=response
+                )
+            self._resolved_field_mapping = None
+            mapping = await self._resolve_field_mapping(tenant_access_token=token)
+        elif cleaning.type_id != 17:
+            raise ValueError("飞书清理图片字段必须是附件类型")
+        field = mapping.get("elimination_type")
+        if field and field.type_id == 3:
+            names = {option.name for option in field.options}
+            required = ["大便", "小便", "大小便都有", "未见排泄", "无法判断"]
+            if not set(required) <= names:
+                options = [{"id": o.option_id, "name": o.name} for o in field.options]
+                options.extend({"name": name} for name in required if name not in names)
+                response = await self._request(
+                    operation="extend_elimination_options",
+                    method="PUT",
+                    url=f"{base}/{field.field_id}",
+                    headers=headers,
+                    json={
+                        "field_name": field.field_name,
+                        "type": 3,
+                        "property": {"options": options},
+                    },
+                )
+                payload = self._parse_json_response(
+                    response, operation="extend_elimination_options"
+                )
+                if payload.get("code") != 0:
+                    raise self._business_error(
+                        operation="extend_elimination_options", payload=payload, response=response
+                    )
+                self._resolved_field_mapping = None
+                mapping = await self._resolve_field_mapping(tenant_access_token=token)
+        return mapping
 
     async def _get_tenant_access_token(self) -> str:
         response = await self._request(
@@ -342,7 +572,7 @@ class FeishuBitableSink:
                     response=response,
                 )
             data = payload.get("data", {})
-            items = data.get("items", [])
+            items = data.get("items") or []
             if not isinstance(items, list):
                 raise self._format_error(
                     operation="list_records",
@@ -355,7 +585,9 @@ class FeishuBitableSink:
                 fields = item.get("fields")
                 if not isinstance(fields, dict):
                     continue
-                if self._field_matches_media_id(fields=fields, media_field=media_field, media_id=media_id):
+                if self._field_matches_media_id(
+                    fields=fields, media_field=media_field, media_id=media_id
+                ):
                     record_id = item.get("record_id")
                     if record_id:
                         return str(record_id)
@@ -576,7 +808,7 @@ class FeishuBitableSink:
         media: PetKitMedia,
         analysis: AnalysisResult,
         mapping: dict[str, FeishuField | None],
-        screenshot_token: str,
+        screenshot_token: str | None,
     ) -> dict[str, Any]:
         fields: dict[str, Any] = {}
         self._set_field(fields, mapping.get("media_id"), media.id, logical_name="media_id")
@@ -594,6 +826,16 @@ class FeishuBitableSink:
             analysis.elimination_type.value,
             logical_name="elimination_type",
         )
+        if analysis.elimination_status is not None:
+            self._set_field(
+                fields,
+                mapping.get("elimination_status"),
+                analysis.occurrence.label,
+                logical_name="elimination_status",
+            )
+            type_field = mapping.get("elimination_type")
+            if type_field and analysis.occurrence != EliminationStatus.CONFIRMED:
+                fields[type_field.field_name] = None
         self._set_field(
             fields,
             mapping.get("stool_score"),
@@ -627,7 +869,7 @@ class FeishuBitableSink:
         self._set_field(
             fields,
             mapping.get("screenshot"),
-            [{"file_token": screenshot_token}],
+            [{"file_token": screenshot_token}] if screenshot_token else [],
             logical_name="screenshot",
         )
         return fields

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
 
 from meow_toilet.app.dependencies import (
     get_dashboard_media_service,
@@ -18,7 +20,7 @@ from meow_toilet.app.dependencies import (
     get_task_store,
 )
 from meow_toilet.config import get_settings
-from meow_toilet.domain.entities import MediaTask
+from meow_toilet.domain.entities import EliminationStatus, EliminationType, MediaTask
 from meow_toilet.observability import configure_logging
 from meow_toilet.services.dashboard import (
     DashboardMediaService,
@@ -26,6 +28,7 @@ from meow_toilet.services.dashboard import (
     DashboardVideoService,
     format_dashboard_datetime,
 )
+from meow_toilet.services.interfaces import MediaTaskStore
 from meow_toilet.services.operations import ManualOperationsService
 
 configure_logging()
@@ -63,12 +66,22 @@ VideoServiceDep = Annotated[
     DashboardVideoService,
     Depends(get_dashboard_video_service),
 ]
+TaskStoreDep = Annotated[MediaTaskStore, Depends(get_task_store)]
+
+
+class ManualReview(BaseModel):
+    status: EliminationStatus
+    kind: EliminationType
+    reason: str = Field(max_length=2000)
+    image_ids: tuple[str, ...] = ()
+    full_video_checked: bool = False
 
 
 def _encode_operation_result(result: Any) -> Any:
     if isinstance(result, MediaTask):
         payload = jsonable_encoder(result)
         payload["task_id"] = payload["id"]
+        payload["elimination_status"] = result.occurrence.value
         return payload
     return jsonable_encoder(result)
 
@@ -86,8 +99,13 @@ async def health() -> dict[str, str | bool]:
 async def dashboard(
     request: Request,
     snapshot_service: SnapshotServiceDep,
+    review_page: Annotated[int | None, Query(ge=1)] = None,
 ) -> HTMLResponse:
-    snapshot = await snapshot_service.build_snapshot()
+    snapshot = (
+        await snapshot_service.build_snapshot(pending_only=True, offset=(review_page - 1) * 8)
+        if review_page
+        else await snapshot_service.build_snapshot()
+    )
     settings = get_settings()
     context = {
         "title": "MeowToliet 猫砂盆看板",
@@ -95,6 +113,7 @@ async def dashboard(
         "task_store_backend": type(get_task_store()).__name__,
         "dispatcher_backend": type(get_job_dispatcher()).__name__,
         "dashboard_timezone": settings.app_timezone,
+        "review_page": review_page,
     }
     return templates.TemplateResponse(request, "dashboard.html", context)
 
@@ -104,7 +123,10 @@ async def dashboard_api(
     snapshot_service: SnapshotServiceDep,
 ) -> dict[str, Any]:
     snapshot = await snapshot_service.build_snapshot()
-    return jsonable_encoder(snapshot)
+    payload = jsonable_encoder(snapshot)
+    for task, record in zip(snapshot.recent_tasks, payload["recent_tasks"], strict=True):
+        record["elimination_status"] = task.occurrence.value
+    return payload
 
 
 @app.get("/api/media/cover/{task_id}")
@@ -124,6 +146,16 @@ async def dashboard_cover(
             "Pragma": "no-cache",
         },
     )
+
+
+@app.get("/api/media/cleaning/{task_id}/{image_id}")
+async def dashboard_cleaning_image(
+    task_id: str, image_id: str, media_service: MediaServiceDep
+) -> Response:
+    asset = await media_service.load_cleaning_asset(task_id, image_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Cleaning image not found")
+    return Response(content=asset[0], media_type=asset[1], headers={"Cache-Control": "no-store"})
 
 
 @app.get("/tasks/{task_id}/player", response_class=HTMLResponse)
@@ -209,3 +241,19 @@ async def process_task(
         "snapshot": jsonable_encoder(snapshot),
     }
 
+
+@app.post("/api/operations/review/{task_id}")
+async def review_task(
+    task_id: str, review: ManualReview, task_store: TaskStoreDep
+) -> dict[str, str]:
+    if review.status == EliminationStatus.NO_ELIMINATION and not review.full_video_checked:
+        raise HTTPException(status_code=422, detail="请确认完整看过进出与关键过程的录像。")
+    try:
+        task = await task_store.record_manual_review(
+            task_id, datetime.now(UTC), review.status, review.kind, review.reason, review.image_ids
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="未找到这次如厕事件。") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"task_id": task.id, "status": task.occurrence.label}

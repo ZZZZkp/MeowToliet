@@ -352,7 +352,7 @@
         <article class="card metric">
           <div class="label">等待处理</div>
           <strong>{{ snapshot.queue.queued }}</strong>
-          <p>等待下一次处理流程领取的任务数量。</p>
+          <p>等待领取的任务；另有 {{ snapshot.queue.waiting }} 条等待次日素材。</p>
         </article>
         <article class="card metric">
           <div class="label">处理中</div>
@@ -362,12 +362,12 @@
         <article class="card metric">
           <div class="label">已完成</div>
           <strong>{{ snapshot.queue.succeeded }}</strong>
-          <p>已经完成截图提取和飞书写入的任务数量。</p>
+          <p>已完成鉴定；飞书同步进度见每条记录。</p>
         </article>
         <article class="card metric">
           <div class="label">失败任务</div>
           <strong>{{ snapshot.queue.failed }}</strong>
-          <p>这些任务适合作为后续重试和回放入口。</p>
+          <p>另有 {{ snapshot.queue.media_failed }} 条素材获取失败，可手动重试。</p>
         </article>
       </section>
 
@@ -416,7 +416,16 @@
         </article>
       </section>
 
-      <h2 class="section-title">最近任务</h2>
+      <h2 class="section-title">{{ '是否排泄待复核' if review_page else '最近任务' }}</h2>
+      <div class="control-row">
+        {% if review_page %}
+        <a href="/">最近任务</a>
+        {% if review_page > 1 %}<a href="/?review_page={{ review_page - 1 }}">上一页</a>{% endif %}
+        {% if snapshot.has_more %}<a href="/?review_page={{ review_page + 1 }}">下一页</a>{% endif %}
+        {% else %}
+        <a href="/?review_page=1">查看所有待复核事件</a>
+        {% endif %}
+      </div>
       <section class="task-grid">
         {% for task in snapshot.recent_tasks %}
         <article
@@ -426,11 +435,11 @@
           role="button"
           aria-label="打开 {{ task.media.id }} 的视频回放"
         >
-          {% if task.preview_path or task.media.cover_url %}
+          {% if task.screenshot_path or task.preview_path or task.media.cover_url %}
           <img
             class="cover"
             src="/api/media/cover/{{ task.id }}?ts={{ snapshot.generated_at.timestamp()|int }}"
-            alt="{{ task.media.id }} 的 PetKit 封面图"
+            alt="{{ task.media.id }} 的事件截图或预览图"
             data-device-id="{{ task.media.device_id }}"
             data-task-id="{{ task.id }}"
             loading="lazy"
@@ -460,6 +469,35 @@
             <div class="task-copy">
               来源日期 {{ task.media.source_day }} · 发现时间 {{ task.discovered_at|dashboard_datetime }}
             </div>
+            {% if task.evidence_state %}
+            {% set latest = (task.evidence_state.get('history') or [{}])[-1] %}
+            <div class="task-copy">素材：{{ {'complete':'齐全','partial':'不齐全','missing':'全部缺失'}.get(task.evidence_state.get('completeness'), '') }} ·
+              追补：{{ {'complete':'素材已齐全','pending':'每日追补中','expired':'已到期'}.get(task.evidence_state.get('reconciliation'), '') }} ·
+              结果版本 {{ task.evidence_state.get('result_version', 0) }}
+            </div>
+            {% if task.screenshot_path %}
+            <a class="evidence-image-link" href="/api/media/cover/{{ task.id }}" target="_blank" onclick="event.stopPropagation()">放大视频截图</a>
+            {% else %}<div class="task-copy">无排泄实物视频截图（封面仅作上下文预览）</div>{% endif %}
+            <div class="task-copy">{{ task.evidence_state.get('missing_reasons', [])|join('；') }} {{ task.evidence_state.get('processing_reason', '') }}</div>
+            {% if task.evidence_state.get('history') %}
+            <div class="task-copy">素材来源：{{ {'video_and_images':'视频与图片','video_only':'仅视频','images_only':'仅图片'}.get(latest.get('evidence_source'), '') }}</div>
+            <details onclick="event.stopPropagation()" onkeydown="event.stopPropagation()"><summary>鉴定与补判记录</summary>
+              {% for version in task.evidence_state['history'] %}
+              <p>版本 {{ version.version }} · {{ version.change_reason }} · {{ {'confirmed':'确认排泄','pending':'是否排泄待确认','no_elimination':'确认未排泄'}.get(version.elimination_status, version.elimination_type) }}：{{ version.reason }}</p>
+              {% endfor %}
+            </details>
+            {% endif %}
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px" aria-label="清理图片">
+              {% for image in task.media.cleaning_images %}
+              {% if image.local_path %}
+              <a class="evidence-image-link" href="/api/media/cleaning/{{ task.id }}/{{ image.id }}" target="_blank" onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">
+                <img src="/api/media/cleaning/{{ task.id }}/{{ image.id }}" width="90" loading="lazy" alt="清理图片 {{ image.order + 1 }}" style="width:100%;height:70px;object-fit:cover;border-radius:6px">
+                <span>{{ '待复核图片' if task.occurrence.value == 'pending' else '支持鉴定' if image.id in latest.get('cleaning_image_ids', []) else '关联清理照片' }}</span>
+              </a>
+              {% else %}<span>清理图片 {{ image.order + 1 }}：{{ image.error or '尚未上传' }}</span>{% endif %}
+              {% else %}<span>清理图片缺失</span>{% endfor %}
+            </div>
+            {% endif %}
             <div class="detail-grid">
               <div class="detail-row">
                 <div class="detail-chip">分析尝试 {{ task.attempts }} 次</div>
@@ -512,9 +550,12 @@
             {% if task.feishu_record_id %}
             <div class="task-copy mono">Feishu Record {{ task.feishu_record_id }}</div>
             {% endif %}
-            {% if task.elimination_type %}
+            {% if task.elimination_type or (task.evidence_state and task.status.value in ['media_failed', 'failed']) %}
             <div class="task-copy">
-              {{ task.elimination_type.value }} · 置信度 {{ "%.2f"|format(task.confidence or 0.0) }}
+              {{ task.occurrence.label }}
+              {% if task.occurrence.value == 'confirmed' %}
+              · {{ {'poop':'大便','pee':'小便','both':'大小便都有','unknown':'类型不明'}.get(task.elimination_type.value) }}
+              {% endif %}
             </div>
             {% endif %}
             {% if task.stool_shape_note %}
@@ -534,8 +575,36 @@
             {% endif %}
             {% if task.raw_summary %}
             <details class="summary-panel">
-              <summary>查看 Gemini 摘要</summary>
+              <summary>查看鉴定依据</summary>
               <div class="task-copy">{{ task.raw_summary }}</div>
+            </details>
+            {% endif %}
+            {% if task.evidence_state %}
+            <details class="summary-panel">
+              <summary>人工复核</summary>
+              <form class="review-form" data-task-id="{{ task.id }}">
+                <label>结论
+                  <select name="conclusion">
+                    <option value="pending:unknown">是否排泄待确认</option>
+                    <option value="confirmed:pee">小便</option>
+                    <option value="confirmed:poop">大便</option>
+                    <option value="confirmed:both">大小便都有</option>
+                    <option value="confirmed:unknown">已排泄，类型不明</option>
+                    {% if task.evidence_state.get('photo_absence_confirmed') %}
+                    <option value="no_elimination:none">确认未排泄</option>
+                    {% endif %}
+                  </select>
+                </label>
+                <label>观察依据 <textarea name="reason" required maxlength="2000"></textarea></label>
+                {% for image in task.media.cleaning_images if image.local_path %}
+                <label><input type="checkbox" name="image_ids" value="{{ image.id }}"> 清理图 {{ loop.index }} 支持结论</label>
+                {% endfor %}
+                {% if task.evidence_state.get('photo_absence_confirmed') %}
+                <label><input type="checkbox" name="full_video_checked"> 已核对完整进出和关键过程</label>
+                {% endif %}
+                <button class="button secondary" type="submit">保存复核</button>
+                <div class="task-copy" role="status"></div>
+              </form>
             </details>
             {% endif %}
             <div class="control-row">
@@ -554,14 +623,20 @@
         </article>
         {% else %}
         <article class="card">
-          <div class="label">还没有任务</div>
+          <div class="label">{{ '这一页没有待复核事件' if review_page else '还没有任务' }}</div>
+          {% if not review_page %}
           <p>
             当调度器开始轮询 PetKit 媒体记录后，任务和封面图就会自动出现在这里。
           </p>
+          {% endif %}
         </article>
         {% endfor %}
       </section>
     </main>
+    <dialog id="evidence-lightbox" aria-label="证据图片放大查看" style="max-width:94vw;max-height:94vh;border:0;border-radius:16px;padding:16px">
+      <button type="button" id="close-evidence-lightbox" style="display:block;margin-left:auto">关闭图片</button>
+      <img id="evidence-lightbox-image" alt="放大的证据图片" style="display:block;max-width:88vw;max-height:80vh;object-fit:contain">
+    </dialog>
     <script>
       const dashboardTimezone = {{ dashboard_timezone|tojson }};
       const sourceDayInput = document.getElementById("source-day");
@@ -660,6 +735,21 @@
         return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
       }
 
+      const evidenceDialog = document.getElementById("evidence-lightbox");
+      const evidenceImage = document.getElementById("evidence-lightbox-image");
+      document.querySelectorAll(".evidence-image-link").forEach((link) => {
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          evidenceImage.src = link.href;
+          evidenceDialog.showModal();
+        });
+      });
+      document.getElementById("close-evidence-lightbox").addEventListener("click", () => {
+        evidenceDialog.close();
+        evidenceImage.removeAttribute("src");
+      });
+
       document.querySelectorAll(".cover[data-task-id]").forEach((image) => {
         image.addEventListener("error", () => {
           if (image.dataset.fallbackApplied === "true") {
@@ -728,6 +818,39 @@
       document.querySelectorAll(".open-player-button").forEach((button) => {
         button.addEventListener("click", () => {
           openTaskPlayer(button.dataset.taskId);
+        });
+      });
+
+      document.querySelectorAll(".review-form").forEach((form) => {
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const values = new FormData(form);
+          const [status, kind] = values.get("conclusion").split(":");
+          const button = form.querySelector("button");
+          const message = form.querySelector("[role=status]");
+          button.disabled = true;
+          try {
+            const response = await fetch(`/api/operations/review/${encodeURIComponent(form.dataset.taskId)}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                status, kind,
+                reason: values.get("reason"),
+                image_ids: values.getAll("image_ids"),
+                full_video_checked: values.has("full_video_checked"),
+              }),
+            });
+            const payload = await response.json();
+            if (!response.ok) {
+              message.textContent = typeof payload.detail === "string" ? payload.detail : "请检查输入后重试。";
+              return;
+            }
+            window.location.reload();
+          } catch {
+            message.textContent = "复核保存失败，请重试。";
+          } finally {
+            button.disabled = false;
+          }
         });
       });
 

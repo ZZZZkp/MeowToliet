@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 
 class EliminationType(StrEnum):
@@ -11,9 +12,36 @@ class EliminationType(StrEnum):
     PEE = "pee"
     BOTH = "both"
     UNKNOWN = "unknown"
+    NONE = "none"
+
+    @property
+    def includes_stool(self) -> bool:
+        return self in {EliminationType.POOP, EliminationType.BOTH}
+
+
+class EliminationStatus(StrEnum):
+    CONFIRMED = "confirmed"
+    PENDING = "pending"
+    NO_ELIMINATION = "no_elimination"
+
+    @property
+    def label(self) -> str:
+        return {
+            EliminationStatus.CONFIRMED: "确认排泄",
+            EliminationStatus.PENDING: "是否排泄待确认",
+            EliminationStatus.NO_ELIMINATION: "确认未排泄",
+        }[self]
+
+    @classmethod
+    def from_type(cls, kind: EliminationType | None) -> EliminationStatus:
+        if kind in {EliminationType.PEE, EliminationType.POOP, EliminationType.BOTH}:
+            return cls.CONFIRMED
+        return cls.PENDING
 
 
 class JobStatus(StrEnum):
+    WAITING = "waiting"
+    MEDIA_FAILED = "media_failed"
     QUEUED = "queued"
     RUNNING = "running"
     SUCCEEDED = "succeeded"
@@ -36,6 +64,19 @@ class PetKitDevice:
 
 
 @dataclass(frozen=True, slots=True)
+class CleaningImage:
+    id: str
+    cleaning_event_id: str
+    related_event: str
+    order: int
+    url: str | None
+    aes_key: str = ""
+    captured_at: str | None = None
+    local_path: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PetKitMedia:
     id: str
     device_id: str
@@ -44,6 +85,11 @@ class PetKitMedia:
     encrypted_download_url: str | None
     source_day: str
     pet_name: str | None = None
+    event_type: str | None = None
+    raw_event_id: str | None = None
+    cleaning_images: tuple[CleaningImage, ...] = ()
+    evidence_errors: tuple[str, ...] = ()
+    cleaning_listing_complete: bool = False
 
     @property
     def dedupe_key(self) -> str:
@@ -54,31 +100,51 @@ class PetKitMedia:
 class PipelineRequest:
     media: PetKitMedia
     pet_id: str | None = None
+    evidence_state: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
 class ScreenshotArtifact:
     path: Path
-    captured_at: datetime
+    captured_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
 class AnalysisResult:
     event_time: datetime
-    event_offset_seconds: float
+    event_offset_seconds: float | None
     elimination_type: EliminationType
     stool_score: str | None
     stool_shape_note: str | None
     confidence: float
     raw_summary: str
+    screenshot_offset_seconds: float | None = None
+    evidence_source: str | None = None
+    cleaning_image_ids: tuple[str, ...] = ()
+    missing_reasons: tuple[str, ...] = ()
+    model_payload: dict[str, Any] = field(default_factory=dict)
+    elimination_status: EliminationStatus | None = None
+    video_supports_no_elimination: bool = False
+
+    @property
+    def occurrence(self) -> EliminationStatus:
+        return self.elimination_status or EliminationStatus.from_type(self.elimination_type)
+
+    @property
+    def capture_offset_seconds(self) -> float | None:
+        if self.screenshot_offset_seconds is not None:
+            return self.screenshot_offset_seconds
+        return self.event_offset_seconds
 
 
 @dataclass(frozen=True, slots=True)
 class PipelineOutcome:
     media_id: str
-    screenshot: ScreenshotArtifact
+    screenshot: ScreenshotArtifact | None
     analysis: AnalysisResult
     feishu_record_id: str | None = None
+    input_version: str | None = None
+    change_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +174,17 @@ class MediaTask:
     stool_shape_note: str | None = None
     confidence: float | None = None
     raw_summary: str | None = None
+    evidence_state: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def occurrence(self) -> EliminationStatus:
+        latest = (self.evidence_state.get("history") or [{}])[-1]
+        status = latest.get("elimination_status")
+        return (
+            EliminationStatus(status)
+            if status
+            else EliminationStatus.from_type(self.elimination_type)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +210,8 @@ class QueueSnapshot:
     running: int
     succeeded: int
     failed: int
+    waiting: int = 0
+    media_failed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,3 +229,4 @@ class DashboardSnapshot:
     poll_interval_seconds: int
     check_interval_seconds: int
     recent_tasks: list[MediaTask]
+    has_more: bool = False
