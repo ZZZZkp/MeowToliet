@@ -118,7 +118,7 @@ def observe(task: MediaTask, media: PetKitMedia, now: datetime, *, fresh: bool =
     )
     changed = state["input_version"] != state.get("analyzed_version")
     if not busy and not expired:
-        if complete or state["poll_count"] >= 2:
+        if video or state["poll_count"] >= 2:
             if not video and not pictures:
                 status = JobStatus.MEDIA_FAILED
             elif changed:

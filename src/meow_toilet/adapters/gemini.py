@@ -6,7 +6,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +120,7 @@ GEMINI_PROMPT += """
 visual_evidence=indeterminate，elimination_type=unknown。
 尿液或尿团也需可靠视觉依据；不能用“发现结块，判断为小便”的默认规则。
 视频中没有明确可见的排泄物时 video_evidence_visible=false，两个时间字段均为 null。
+视频中明确可见本次排泄物时，必须提供能看到实物的 screenshot_offset_seconds。
 猫蹲下、排泄姿势、猫离开、刨砂开始或结束都不能作为排泄物可见时间。
 如仅有清理图能辨认排泄物本体，允许分类但 video_evidence_visible=false，时间字段仍为 null。
 """
@@ -178,8 +179,6 @@ class GeminiAnalyzer:
         *,
         missing_reasons: tuple[str, ...] = (),
     ) -> AnalysisResult:
-        from dataclasses import replace
-
         uploaded_file = None
         active_file = None
         try:
@@ -195,29 +194,6 @@ class GeminiAnalyzer:
                     self._logger.warning("gemini_file_delete_failed", file_name=uploaded_file.name)
         try:
             result = self._payload_to_result(payload, media)
-            if media.event_type == "pet_out":
-                expected = {
-                    EliminationType.POOP: "exposed_stool",
-                    EliminationType.PEE: "urine",
-                    EliminationType.BOTH: "both",
-                    EliminationType.NONE: "no_waste",
-                }
-                if result.elimination_type != EliminationType.UNKNOWN and (
-                    payload.get("visual_evidence") != expected[result.elimination_type]
-                ):
-                    result = replace(
-                        result,
-                        elimination_type=EliminationType.UNKNOWN,
-                        stool_shape_note=None,
-                        raw_summary="可见实物依据不足，无法判断。模型原说明：" + result.raw_summary,
-                    )
-                if payload.get("video_evidence_visible") is not True:
-                    result = replace(
-                        result, event_offset_seconds=None, screenshot_offset_seconds=None
-                    )
-                if result.elimination_type in {EliminationType.NONE, EliminationType.UNKNOWN}:
-                    result = replace(result, stool_shape_note=None)
-
             supplied = {image.id for image in media.cleaning_images if image.local_path}
             if set(result.cleaning_image_ids) - supplied:
                 raise ValueError("Gemini referenced cleaning images that were not provided")
@@ -228,98 +204,68 @@ class GeminiAnalyzer:
                 if decoded_video
                 else "images_only"
             )
-            return replace(
+            result = replace(
                 result,
                 evidence_source=source,
                 missing_reasons=missing_reasons,
-                video_supports_no_elimination=(
-                    decoded_video is not None
-                    and result.elimination_type == EliminationType.NONE
-                    and payload.get("visual_evidence") == "no_waste"
-                    and payload.get("full_visit_visible") is True
-                    and payload.get("video_evidence_visible") is False
-                ),
                 event_offset_seconds=result.event_offset_seconds if decoded_video else None,
                 screenshot_offset_seconds=result.screenshot_offset_seconds
                 if decoded_video
                 else None,
             )
+            if media.event_type == "pet_out":
+                return self._apply_joint_evidence_rules(result, has_video=decoded_video is not None)
+            return result
         except ValueError as exc:
             raise self._format_error(operation="generate_content", message=str(exc)) from exc
 
-    async def verify_litter_evidence(
-        self, media: PetKitMedia, analysis: AnalysisResult, screenshot: Path | None
-    ) -> AnalysisResult:
-        """Independently check positive claims against still evidence, without priming the label."""
-        from dataclasses import replace
-
-        if analysis.elimination_type == EliminationType.NONE:
-            return replace(
-                analysis,
-                elimination_type=EliminationType.UNKNOWN,
-                event_offset_seconds=None,
-                screenshot_offset_seconds=None,
-                raw_summary=(
-                    "完整录像未见排泄物，需核对清理照片状态。"
-                    if analysis.video_supports_no_elimination
-                    else "录像证据不足，无法确认是否排泄。"
-                )
-                + analysis.raw_summary,
-            )
-        if analysis.elimination_type == EliminationType.UNKNOWN and (
-            analysis.model_payload.get("visual_evidence") != "untyped_waste"
+    @staticmethod
+    def _apply_joint_evidence_rules(result: AnalysisResult, *, has_video: bool) -> AnalysisResult:
+        payload = result.model_payload
+        kind = result.elimination_type
+        visual_evidence = payload.get("visual_evidence")
+        video_evidence = payload.get("video_evidence_visible")
+        if (
+            has_video
+            and video_evidence is True
+            and result.screenshot_offset_seconds is not None
+            and kind in POSITIVE_VISUAL_EVIDENCE
+            and visual_evidence == POSITIVE_VISUAL_EVIDENCE[kind]
         ):
-            return analysis
-        if screenshot is None and not any(i.local_path for i in media.cleaning_images):
             return replace(
-                analysis,
-                elimination_type=EliminationType.UNKNOWN,
-                event_offset_seconds=None,
-                screenshot_offset_seconds=None,
-                stool_shape_note=None,
-                raw_summary="没有可复核的实物截图或清理图，无法判断。" + analysis.raw_summary,
+                result,
+                elimination_status=EliminationStatus.CONFIRMED,
+                stool_shape_note=None
+                if kind == EliminationType.UNKNOWN
+                else result.stool_shape_note,
+                stool_score=None if kind == EliminationType.UNKNOWN else result.stool_score,
             )
-        payload = await self._generate_structured_response(
-            None, media=media, review_screenshot=screenshot, review=True
+
+        supports_no_elimination = (
+            has_video
+            and kind == EliminationType.NONE
+            and visual_evidence == "no_waste"
+            and payload.get("full_visit_visible") is True
+            and video_evidence is False
         )
-        review = self._payload_to_result(payload, media)
-        supplied = {i.id for i in media.cleaning_images if i.local_path}
-        if set(review.cleaning_image_ids) - supplied:
-            raise ValueError("Visual review referenced an image that was not supplied")
-        supported = (
-            payload.get("visual_evidence") == POSITIVE_VISUAL_EVIDENCE.get(review.elimination_type)
-            and review.elimination_type in POSITIVE_VISUAL_EVIDENCE
-        )
-        video_visible = screenshot is not None and payload.get("video_evidence_visible") is True
-        same_type = review.elimination_type == analysis.elimination_type
-        if not same_type or analysis.elimination_type == EliminationType.UNKNOWN:
-            shared_photo = bool(set(analysis.cleaning_image_ids) & set(review.cleaning_image_ids))
-            supported = supported and (video_visible or shared_photo)
-        model_payload = {**analysis.model_payload, "independent_visual_review": payload}
-        if not supported:
-            return replace(
-                analysis,
-                elimination_type=EliminationType.UNKNOWN,
-                elimination_status=EliminationStatus.PENDING,
-                stool_shape_note=None,
-                event_offset_seconds=None,
-                screenshot_offset_seconds=None,
-                raw_summary="静态证据复核无法可靠支持初判：" + review.raw_summary,
-                model_payload=model_payload,
-            )
+        if supports_no_elimination:
+            reason = "完整录像未见排泄物，需核对清理照片状态。"
+        elif kind == EliminationType.NONE:
+            reason = "录像证据不足，无法确认是否排泄。"
+        elif kind != EliminationType.UNKNOWN or visual_evidence == "untyped_waste":
+            reason = "录像中缺少可定位且支持结论的排泄物证据，暂待确认。"
+        else:
+            reason = ""
         return replace(
-            analysis,
-            elimination_type=analysis.elimination_type if same_type else EliminationType.UNKNOWN,
-            elimination_status=EliminationStatus.CONFIRMED,
-            cleaning_image_ids=review.cleaning_image_ids,
-            stool_shape_note=analysis.stool_shape_note if same_type else None,
-            stool_score=analysis.stool_score if same_type else None,
-            raw_summary=analysis.raw_summary
-            if same_type
-            else ("初判和复核均看到本次排泄物，类型意见不一致。" + review.raw_summary),
-            model_payload=model_payload,
-            event_offset_seconds=analysis.event_offset_seconds if video_visible else None,
-            screenshot_offset_seconds=analysis.screenshot_offset_seconds if video_visible else None,
+            result,
+            elimination_type=EliminationType.UNKNOWN,
+            elimination_status=EliminationStatus.PENDING,
+            event_offset_seconds=None,
+            screenshot_offset_seconds=None,
+            stool_shape_note=None,
+            stool_score=None,
+            raw_summary=reason + result.raw_summary,
+            video_supports_no_elimination=supports_no_elimination,
         )
 
     async def _upload_file(self, video_path: Path) -> UploadedGeminiFile:
@@ -397,8 +343,6 @@ class GeminiAnalyzer:
         uploaded_file: UploadedGeminiFile | None,
         *,
         media: PetKitMedia | None = None,
-        review_screenshot: Path | None = None,
-        review: bool = False,
     ) -> dict[str, Any]:
         input_parts = []
         if uploaded_file:
@@ -438,33 +382,7 @@ class GeminiAnalyzer:
                             },
                         ]
                     )
-        if review_screenshot is not None:
-            input_parts.extend(
-                [
-                    {"text": "独立复核用的视频候选截图，需核对是否有排泄物本体"},
-                    {
-                        "inline_data": {
-                            "mime_type": "image/jpeg",
-                            "data": base64.b64encode(review_screenshot.read_bytes()).decode(),
-                        }
-                    },
-                ]
-            )
         input_parts.append({"text": GEMINI_PROMPT})
-        if review:
-            input_parts.append(
-                {
-                    "text": "这是独立静态证据复核，未提供完整视频，不要推断视频过程。"
-                    "只根据全部清理图及存在时的候选视频截图判断。砂粒包覆的圆柱/条状/块状物"
-                    "不能单靠形状确认为大便，也不能因未见大便就默认尿团；"
-                    "不能排除另一解释则 unknown。"
-                    "所有视频时间字段均返回 null，full_visit_visible 返回 false。"
-                    "video_evidence_visible "
-                    "只表示候选截图里确有可辨认的"
-                    "排泄物本体；仅猫的姿势、尾巴、身体、砂面或被砂包覆的结块应为 false。"
-                    "说明直接可见依据和不能排除的解释。"
-                }
-            )
         response = await self._request(
             operation="generate_content",
             method="POST",

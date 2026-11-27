@@ -48,13 +48,6 @@ class VideoProcessor(Protocol):
 
 
 class VisionAnalyzer(Protocol):
-    async def verify_litter_evidence(
-        self,
-        media: PetKitMedia,
-        analysis: AnalysisResult,
-        screenshot: Path | None,
-    ) -> AnalysisResult: ...
-
     async def analyze_litter_evidence(
         self,
         decoded_video: Path | None,

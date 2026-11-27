@@ -121,14 +121,16 @@ class LitterEventPipeline:
                     second_offset=analysis.screenshot_offset_seconds,
                     destination=workspace.screenshot_path,
                 )
-            analysis = await self._analyzer.verify_litter_evidence(
-                usable, analysis, screenshot_file
-            )
-            if screenshot_file is not None and analysis.screenshot_offset_seconds is not None:
+            if screenshot_file is not None:
                 screenshot = await self._artifact_store.persist_screenshot(
                     task_id=media.dedupe_key, source_path=screenshot_file, captured_at=None
                 )
-            if request.evidence_state and analysis.occurrence != EliminationStatus.PENDING:
+            if (
+                request.evidence_state
+                and analysis.occurrence != EliminationStatus.PENDING
+                and images
+                and not reasons
+            ):
                 self._artifact_store.remove_review_video(media)
             return PipelineOutcome(
                 media_id=media.id, screenshot=screenshot, analysis=analysis, input_version=version

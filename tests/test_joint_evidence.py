@@ -208,20 +208,14 @@ def test_v2_backfill_reclassifies_old_none_without_overwriting_history(store):
     asyncio.run(run())
 
 
-def test_daily_wait_degrade_reconcile_and_idempotency(store):
+def test_video_is_queued_immediately_and_later_photos_trigger_reanalysis(store):
     async def run():
         m = media()
         t, created = await store.enqueue_media(m, NOW)
-        assert created and t.status == JobStatus.WAITING
-        assert await store.start_next_task(NOW) is None
-        t, _ = await store.enqueue_media(m, NOW + timedelta(minutes=10))
-        assert t.status == JobStatus.WAITING and t.evidence_state["poll_count"] == 1
-        t, _ = await store.enqueue_media(m, NOW + timedelta(days=1))
-        assert t.status == JobStatus.QUEUED and t.evidence_state["poll_count"] == 2
-        await store.start_task(t.id, NOW + timedelta(days=1))
-        t = await store.mark_succeeded(
-            t.id, NOW + timedelta(days=1), PipelineOutcome(m.id, None, result())
-        )
+        assert created and t.status == JobStatus.QUEUED
+        assert t.evidence_state["poll_count"] == 1
+        assert await store.start_next_task(NOW) is not None
+        t = await store.mark_succeeded(t.id, NOW, PipelineOutcome(m.id, None, result()))
         t = await store.mark_feishu_sync_succeeded(t.id, NOW, feishu_record_id="original-row")
         t, _ = await store.enqueue_media(m, NOW + timedelta(days=2))
         assert t.status == JobStatus.SUCCEEDED
@@ -269,16 +263,17 @@ def test_sql_restart_keeps_wait_and_history_untouched(tmp_path):
     async def run():
         url = f"sqlite:///{tmp_path / 'restart.db'}"
         s = SqlAlchemyMediaTaskStore(url)
-        t, _ = await s.enqueue_media(media(), NOW)
+        candidate = media(encrypted_download_url=None, cleaning_images=(image(),))
+        t, _ = await s.enqueue_media(candidate, NOW)
         old = replace(media(), id="historical", event_type=None)
         await s.enqueue_media(old, NOW)
         s.dispose()
         s = SqlAlchemyMediaTaskStore(url)
-        t, _ = await s.enqueue_media(media(), NOW + timedelta(minutes=10))
+        t, _ = await s.enqueue_media(candidate, NOW + timedelta(minutes=10))
         assert t.status == JobStatus.WAITING and t.evidence_state["poll_count"] == 1
         h, _ = await s.enqueue_media(replace(old, event_type="pet_out"), NOW + timedelta(days=1))
         assert not h.evidence_state and h.status == JobStatus.QUEUED
-        t, _ = await s.enqueue_media(media(), NOW + timedelta(days=1))
+        t, _ = await s.enqueue_media(candidate, NOW + timedelta(days=1))
         assert t.status == JobStatus.QUEUED
         s.dispose()
 
@@ -389,9 +384,6 @@ def test_pipeline_image_only_never_creates_screenshot_and_missing_skips_ai(tmp_p
     calls = []
 
     class Analyzer:
-        async def verify_litter_evidence(self, media, analysis, screenshot):
-            return analysis
-
         async def analyze_litter_evidence(self, video, m, **kwargs):
             calls.append(m)
             assert video is None
@@ -614,6 +606,82 @@ def test_ambiguous_material_overrides_high_confidence_and_invented_video_time(tm
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "kind,evidence,has_video,visible,offset,expected_status,expected_kind",
+    [
+        ("poop", "exposed_stool", True, True, 8, "confirmed", "poop"),
+        ("unknown", "untyped_waste", True, True, 8, "confirmed", "unknown"),
+        ("pee", "urine", True, False, None, "pending", "unknown"),
+        ("pee", "urine", False, True, 8, "pending", "unknown"),
+        ("pee", "urine", True, True, None, "pending", "unknown"),
+        ("pee", "indeterminate", True, True, 8, "pending", "unknown"),
+    ],
+)
+def test_single_gemini_call_requires_locatable_video_evidence(
+    monkeypatch,
+    tmp_path,
+    kind,
+    evidence,
+    has_video,
+    visible,
+    offset,
+    expected_status,
+    expected_kind,
+):
+    photo = tmp_path / "cleaning.jpg"
+    photo.write_bytes(b"jpeg")
+    candidate = media(cleaning_images=(replace(image(), local_path=str(photo)),))
+
+    async def upload(_path):
+        return SimpleNamespace(name="video", mime_type="video/mp4", uri="test-video")
+
+    async def wait(_name):
+        return await upload(None)
+
+    async def delete(_name):
+        pass
+
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        parts = json.loads(req.content)["contents"][0]["parts"]
+        assert sum("inline_data" in part for part in parts) == 1
+        assert any("file_data" in part for part in parts) is has_video
+        payload = {
+            "elimination_type": kind,
+            "visual_evidence": evidence,
+            "video_evidence_visible": visible,
+            "event_offset_seconds": offset,
+            "screenshot_offset_seconds": offset,
+            "cleaning_image_ids": ["image-0"],
+            "confidence": 0.99,
+            "raw_summary": "证据说明",
+        }
+        return httpx.Response(
+            200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]}
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            analyzer = GeminiAnalyzer(api_key="test", model="test", client=client)
+            monkeypatch.setattr(analyzer, "_upload_file", upload)
+            monkeypatch.setattr(analyzer, "_wait_until_active", wait)
+            monkeypatch.setattr(analyzer, "_delete_file", delete)
+            outcome = await analyzer.analyze_litter_evidence(
+                Path("video.mp4") if has_video else None, candidate
+            )
+            assert calls == ["/v1beta/models/test:generateContent"]
+            assert outcome.occurrence == EliminationStatus(expected_status)
+            assert outcome.elimination_type == EliminationType(expected_kind)
+            assert outcome.screenshot_offset_seconds == (
+                8 if expected_status == "confirmed" else None
+            )
+            assert outcome.model_payload["elimination_type"] == kind
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("has_video,full_visit", [(True, True), (True, False), (False, True)])
 def test_gemini_no_waste_requires_full_video_and_stays_pending(monkeypatch, has_video, full_visit):
     async def upload(_path):
@@ -646,10 +714,9 @@ def test_gemini_no_waste_requires_full_video_and_stays_pending(monkeypatch, has_
             result = await analyzer.analyze_litter_evidence(
                 Path("video.mp4") if has_video else None, candidate
             )
-            reviewed = await analyzer.verify_litter_evidence(candidate, result, None)
-            assert reviewed.video_supports_no_elimination == (has_video and full_visit)
-            assert reviewed.occurrence == EliminationStatus.PENDING
-            assert reviewed.elimination_type == EliminationType.UNKNOWN
+            assert result.video_supports_no_elimination == (has_video and full_visit)
+            assert result.occurrence == EliminationStatus.PENDING
+            assert result.elimination_type == EliminationType.UNKNOWN
 
     asyncio.run(run())
 
@@ -696,9 +763,6 @@ def test_failed_video_waits_daily_then_image_fallback_does_not_repeat_ai(tmp_pat
             return replace(
                 result(), evidence_source="images_only", missing_reasons=kwargs["missing_reasons"]
             )
-
-        async def verify_litter_evidence(self, media, analysis, screenshot):
-            return analysis
 
     async def run():
         s = InMemoryMediaTaskStore()
